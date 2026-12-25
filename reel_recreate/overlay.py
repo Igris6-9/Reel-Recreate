@@ -400,8 +400,10 @@ def _extract_overlay_from_frames(frames, out_png=None, spread_thr=50):
 
     tight_static = spread < min(thr, 30)
     bright_static = (spread < thr) & bright_ui
-    raw_mask = hud_band & ((tight_static & (near_edge | accent)) | bright_static)
-    raw_u8 = _remove_tiny_specks((raw_mask.astype(np.uint8)) * 255, min_area=14)
+    # Capture top/bottom HUD elements AND any strictly-stable bright/edged text or logo anywhere in the frame (e.g. centered "Thank YOU", "2026", watermarks)!
+    center_static = (spread < min(thr, 26)) & (gray > 195) & near_edge
+    raw_mask = (hud_band & ((tight_static & (near_edge | accent)) | bright_static)) | center_static
+    raw_u8 = _remove_tiny_specks((raw_mask.astype(np.uint8)) * 255, min_area=12)
 
     coverage = float((raw_u8 > 0).mean())
     if coverage < 0.0005 or coverage > 0.35:

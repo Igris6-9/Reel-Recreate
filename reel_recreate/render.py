@@ -608,8 +608,9 @@ def render_final_reel(folder, match_plan, model_progress=lambda stage, share, ms
                         rd, cl = _open_clip_reader({"path": folder / "user_material" / cname, "kind": ckind}, st_s)
                         readers.append(rd)
                         closers.append(cl)
+                    slot_ov = overlay.best_overlay_for_shot(orig_video, a, b, group_overlays)
                     try:
-                        def slot_gen(start_f=a, count=n_frames, sl=slots, rds=readers):
+                        def slot_gen(start_f=a, count=n_frames, sl=slots, rds=readers, ov_img=slot_ov):
                             orig_cap.set(cv2.CAP_PROP_POS_FRAMES, start_f)
                             for i in range(count):
                                 ok, of = orig_cap.read()
@@ -618,7 +619,10 @@ def render_final_reel(folder, match_plan, model_progress=lambda stage, share, ms
                                 if of.shape[:2] != (h, w):
                                     of = overlay.cover_crop(of, w, h, smart=False)
                                 user_frames = [rd(i, count, fps_f) for rd in rds]
-                                yield overlay.composite_into_slots(of, user_frames, sl)
+                                frame = overlay.composite_into_slots(of, user_frames, sl)
+                                if ov_img is not None:
+                                    frame = _blend_rgba(frame, ov_img)
+                                yield frame
                         _render_raw_segment(slot_gen(), fps_str, (w, h), seg_path)
                     finally:
                         for cl in closers:

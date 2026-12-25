@@ -62,7 +62,11 @@ def upright(info, rotate):
 def read_frames(path, rotate=0, size=None):
     """Yield BGR frames, upright and optionally resized."""
     w, h = size or upright(probe(path), rotate)
-    filters = [f for f in [ROTATE[rotate]] if f] + [f"scale={w}:{h}:flags=lanczos:in_color_matrix=bt709"]
+    # Strip/override invalid 'reserved' color tags that make FFmpeg swscaler fail with error -129.
+    filters = [f for f in [ROTATE[rotate]] if f] + [
+        "setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709",
+        f"scale={w}:{h}:flags=lanczos:in_color_matrix=bt709",
+    ]
     p = subprocess.Popen(
         [tool("ffmpeg"), "-v", "error", "-nostdin", "-noautorotate", "-i", str(path), "-map", "0:v:0",
          "-vf", ",".join(filters), "-fps_mode", "passthrough", "-f", "rawvideo", "-pix_fmt", "bgr24", "-"],
