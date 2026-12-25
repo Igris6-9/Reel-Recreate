@@ -16,6 +16,7 @@ dependencies = [
   "Pillow",
   "fonttools",
   "yt-dlp",
+  "gdown",
   "keyring",
   "anthropic",
   "openai",

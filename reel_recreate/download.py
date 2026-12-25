@@ -6,9 +6,9 @@ from urllib.parse import urlsplit
 
 import yt_dlp
 
-from . import media
+from . import gdrive, media
 
-HOSTS = ("instagram.com", "youtube.com", "youtu.be")
+HOSTS = ("instagram.com", "youtube.com", "youtu.be", "drive.google.com", "drive.usercontent.google.com")
 LONGEST = 180  # seconds
 
 
@@ -22,13 +22,23 @@ def check_link(link):
     parts = urlsplit(link.strip())
     host = (parts.hostname or "").lower()
     if parts.scheme not in ("http", "https") or not any(host == h or host.endswith("." + h) for h in HOSTS):
-        raise LinkError("Paste an Instagram or YouTube link, or choose a video from your computer.")
+        raise LinkError("Paste an Instagram, YouTube, or Google Drive link, or choose a video from your computer.")
     return link.strip()
 
 
 def fetch(link, folder, tick):
     """Download the best version up to Full HD. Returns (file, title)."""
     link = check_link(link)
+    host = (urlsplit(link).hostname or "").lower()
+    if gdrive.is_drive_host(host):
+        try:
+            kind, file_id = gdrive.parse_drive_url(link)
+            if kind == "folder":
+                raise LinkError("For the Sample Reel, paste a single Google Drive video file link (folder links work inside Your Material).")
+            path = gdrive.download_file(file_id, folder, allowed_exts=(".mp4", ".mkv", ".webm", ".mov", ".m4v"), tick=tick)
+            return path, path.stem
+        except gdrive.DriveError as e:
+            raise LinkError(str(e), e) from e
 
     def progress(d):
         total = d.get("total_bytes") or d.get("total_bytes_estimate")

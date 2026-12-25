@@ -5,11 +5,13 @@ It listens only on this computer. API keys are kept in the system's own password
 from __future__ import annotations
 
 import html
+import ipaddress
 import json
 import os
 import re
 import secrets
 import shutil
+import socket
 import subprocess
 import sys
 import uuid
@@ -20,7 +22,7 @@ from urllib.parse import unquote, urlsplit
 
 import keyring
 
-from . import ai, capcut, connect, library, render
+from . import ai, capcut, connect, gdrive, library, render
 from .jobs import XML, Jobs, cover
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -108,8 +110,22 @@ def handler(jobs, settings, token, port, renderer=None):
             self.send(code, json.dumps(value, ensure_ascii=False).encode())
 
         def allowed(self):
-            """Only this computer's own page may talk to the app."""
-            return self.headers.get("Host") in (f"127.0.0.1:{port}", f"localhost:{port}")
+            """Allow localhost and private Wi-Fi/LAN addresses on this server's port."""
+            header = self.headers.get("Host") or ""
+            try:
+                parsed = urlsplit("//" + header)
+                hostname = (parsed.hostname or "").lower()
+                if parsed.port not in (None, port):
+                    return False
+            except ValueError:
+                return False
+            if hostname == "localhost":
+                return True
+            try:
+                addr = ipaddress.ip_address(hostname)
+                return addr.is_loopback or addr.is_private or addr.is_link_local
+            except ValueError:
+                return False
 
         def do_GET(self):
             if not self.allowed():
@@ -229,6 +245,12 @@ def handler(jobs, settings, token, port, renderer=None):
                 folder = jobs.folder(d.get("template") or "")
                 render.delete_material(folder, d.get("file") or "")
                 return self.json({"files": render.list_material(folder)})
+            elif path == "/api/material/drive":
+                folder = jobs.folder(d.get("template") or "")
+                mat_dir = folder / "user_material"
+                mat_dir.mkdir(parents=True, exist_ok=True)
+                info = gdrive.import_links(d.get("links") or "", mat_dir)
+                return self.json({**info, "files": render.list_material(folder)})
             elif path == "/api/render/start":
                 folder = jobs.folder(d.get("name") or "")
                 return self.json({"render": renderer.start(folder, settings.model)})
@@ -304,15 +326,30 @@ class Server(ThreadingHTTPServer):
             super().handle_error(request, client_address)
 
 
-def serve(port=8990, data=ROOT, show=True):
+def _lan_ip():
+    """Best-effort local Wi-Fi/LAN IPv4 address for printing the phone URL."""
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+            s.connect(("8.8.8.8", 80))
+            return s.getsockname()[0]
+    except OSError:
+        return "127.0.0.1"
+
+
+def serve(port=8990, data=ROOT, show=True, host="0.0.0.0"):
     data = Path(data)
     token = secrets.token_urlsafe(24)
     (data / "work").mkdir(parents=True, exist_ok=True)
     jobs, settings, renderer = Jobs(data / "work", data / "output"), Settings(data / "settings.json"), render.RenderJobs()
-    server = Server(("127.0.0.1", port), BaseHTTPRequestHandler)
+    server = Server((host, port), BaseHTTPRequestHandler)
     port = server.server_address[1]
     server.RequestHandlerClass = handler(jobs, settings, token, port, renderer)
-    print(f"Reel Recreate by IGR!S is running at http://127.0.0.1:{port}\nKeep this window open. Close it to stop.", flush=True)
+    msg = f"Reel Recreate by IGR!S is running at http://127.0.0.1:{port}"
+    if host == "0.0.0.0":
+        lan = _lan_ip()
+        if lan != "127.0.0.1":
+            msg += f"\nOpen on your phone (same Wi-Fi): http://{lan}:{port}"
+    print(f"{msg}\nKeep this window open. Close it to stop.", flush=True)
     if show:
         webbrowser.open(f"http://127.0.0.1:{port}")
     return server

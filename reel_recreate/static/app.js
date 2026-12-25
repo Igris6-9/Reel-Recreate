@@ -527,6 +527,39 @@ $('renderStop').onclick = async () => {
   try { await call('/api/render/stop', {}); } catch {}
 };
 
+$('driveImport').onclick = async () => {
+  renderError('');
+  const noteEl = $('driveNote');
+  const raw = $('driveLinks').value.trim();
+  const templateName = selectedTemplate || $('renderTemplate').value;
+  if (!templateName) {
+    return renderError('First recreate a Sample Reel so there is a template folder to import Drive files into.');
+  }
+  if (!raw) {
+    return renderError('Paste a public Google Drive file or folder link first.');
+  }
+  $('driveImport').disabled = true;
+  noteEl.hidden = false;
+  noteEl.className = 'drive-note';
+  noteEl.textContent = 'Importing from Google Drive…';
+  try {
+    const r = await call('/api/material/drive', {template: templateName, links: raw});
+    savedFiles = r.files || savedFiles;
+    $('driveLinks').value = '';
+    $('materialToolbar').hidden = false;
+    drawMaterialGrid();
+    const parts = [`Imported ${r.saved.length} ${r.saved.length === 1 ? 'file' : 'files'} from Drive`];
+    if (r.skipped && r.skipped.length) parts.push(`skipped ${r.skipped.length} non-media`);
+    if (r.errors && r.errors.length) parts.push(`${r.errors.length} failed: ${r.errors[0]}`);
+    noteEl.className = 'drive-note ' + (r.errors && r.errors.length ? '' : 'ok');
+    noteEl.textContent = parts.join(' · ') + '.';
+  } catch (e) {
+    noteEl.className = 'drive-note bad';
+    noteEl.textContent = e.message;
+  }
+  $('driveImport').disabled = false;
+};
+
 $('autoGenerate').onclick = async () => {
   renderError('');
   const templateName = selectedTemplate || $('renderTemplate').value;

@@ -57,6 +57,7 @@ def main(argv=None):
     ap = argparse.ArgumentParser(prog="reel-recreate", description="Reel Recreate by IGR!S: turn a reel into an editable Premiere Pro template.")
     ap.add_argument("command", nargs="?", choices=["start", "key", "setup"], default="start", help="start opens the app, key saves your API key, setup checks FFmpeg")
     ap.add_argument("service", nargs="?", choices=list(ai.PROVIDERS), help="AI service for the key command")
+    ap.add_argument("--host", default="0.0.0.0", help="network interface to bind to (default: 0.0.0.0 for LAN/mobile access)")
     ap.add_argument("--port", type=int, default=8990)
     ap.add_argument("--no-open", action="store_true", help="do not open the browser")
     x = ap.parse_args(argv)
@@ -69,7 +70,7 @@ def main(argv=None):
             return key(app.Settings(data / "settings.json"), x.service)
         media.tool("ffprobe")
         try:
-            server = app.serve(x.port, data, show=not x.no_open)
+            server = app.serve(x.port, data, show=not x.no_open, host=x.host)
         except OSError:
             print("Reel Recreate is already running. Opening it.")
             return None if x.no_open else webbrowser.open(f"http://127.0.0.1:{x.port}")

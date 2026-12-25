@@ -19,7 +19,7 @@
     <section id="startPanel" class="panel">
       <h1>Recreate a reel</h1>
       <form id="linkForm" class="row">
-        <input id="link" type="url" inputmode="url" autocomplete="off" aria-label="Reel link" placeholder="Paste an Instagram or YouTube link">
+        <input id="link" type="url" inputmode="url" autocomplete="off" aria-label="Reel link" placeholder="Paste Instagram, YouTube, or Drive link">
         <button class="primary" type="submit">Recreate</button>
       </form>
       <label id="drop" class="drop"><input id="file" type="file" accept=".mp4,.mov,.m4v,.webm,.mkv,video/*"><span>or <b>choose a sample video</b>, or drop it here</span></label>
@@ -34,6 +34,11 @@
         <input id="materialInput" type="file" multiple accept="image/*,video/*,.mp4,.mov,.m4v,.webm,.mkv,.avi,.jpg,.jpeg,.png,.webp,.bmp">
         <span><b>Add photos &amp; videos</b>, or drop multiple batches here</span>
       </label>
+      <div class="drive-row">
+        <input id="driveLinks" type="text" autocomplete="off" aria-label="Google Drive file or folder links" placeholder="Or paste Google Drive file/folder link(s)">
+        <button id="driveImport" type="button">Import Drive</button>
+      </div>
+      <p id="driveNote" class="drive-note" hidden></p>
       <div id="materialToolbar" class="material-toolbar" hidden>
         <label class="tpl-pick"><span>Template</span><select id="renderTemplate" aria-label="Target sample reel template"></select></label>
         <button id="clearMaterial" type="button">Clear queued</button>
