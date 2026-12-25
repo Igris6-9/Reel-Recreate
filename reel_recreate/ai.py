@@ -13,7 +13,7 @@ PROVIDERS = {
                "help": "https://platform.claude.com/settings/keys"},
     "openai": {"label": "OpenAI (GPT)", "url": "https://api.openai.com/v1", "key": True, "models": [],
                "help": "https://platform.openai.com/api-keys"},
-    "gemini": {"label": "Google Gemini", "url": "https://generativelanguage.googleapis.com/v1beta/openai/", "key": True, "models": [],
+    "gemini": {"label": "Google Gemini", "url": "https://generativelanguage.googleapis.com/v1beta/openai/", "key": True, "models": ["gemini-2.5-flash", "gemini-2.0-flash", "gemini-2.5-pro"],
                "help": "https://aistudio.google.com/apikey"},
     "openrouter": {"label": "OpenRouter", "url": "https://openrouter.ai/api/v1", "key": True, "models": [],
                    "help": "https://openrouter.ai/keys"},

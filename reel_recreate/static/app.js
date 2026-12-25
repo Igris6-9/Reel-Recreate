@@ -1,8 +1,10 @@
 'use strict';
 const $ = id => document.getElementById(id);
 const STEPS = {get: 'Downloading video', sound: 'Extracting audio', cuts: 'Making cuts', words: 'Reading text', measure: 'Matching text timing', effects: 'Adding effects', text: 'Adding texts', build: 'Building Premiere file'};
+const RENDER_STEPS = [['uploading', 'Uploading'], ['analyzing', 'Analyzing'], ['matching', 'Matching'], ['rendering', 'Rendering'], ['done', 'Done']];
 let token = document.documentElement.dataset.token;
 let state = null, shown = null, timer = null, result = null, offline = false;
+let queuedFiles = [], savedFiles = [], uploading = false, renderShown = null, selectedTemplate = '';
 
 async function call(path, data, options) {
   const send = () => fetch(path, options || data ? {method: 'POST', ...(options || {headers: {'Content-Type': 'application/json'}, body: JSON.stringify(data)}),
@@ -50,7 +52,7 @@ async function refresh() {
     offline = !!e.offline;
     problem(e.message);
   }
-  timer = setTimeout(refresh, state && state.job && state.job.state === 'running' ? 600 : 3000);
+  timer = setTimeout(refresh, (state && state.job && state.job.state === 'running') || (state && state.render && state.render.state === 'running') ? 600 : 3000);
 }
 
 /* The step cards. at is the running step, or the number of steps when everything is finished. */
@@ -104,7 +106,9 @@ function draw(next) {
   if (templates.history !== names) {
     templates.history = names;
     templates();
+    syncTemplateSelect();
   }
+  drawRender(state.render);
 }
 
 /* A short message at the bottom of the screen. */
@@ -197,6 +201,9 @@ async function open(name) {
   $('resultApps').replaceChildren(...apps(name));
   $('fontBox').hidden = !result.fonts.length;
   $('fontText').textContent = 'Install for an exact match: ' + result.fonts.join(', ') + '. A similar font is used until then.';
+  selectedTemplate = name;
+  syncTemplateSelect();
+  loadSavedMaterial(name);
   $('workPanel').scrollIntoView({block: 'start', behavior: matchMedia('(prefers-reduced-motion:reduce)').matches ? 'auto' : 'smooth'});
 }
 
@@ -322,4 +329,244 @@ $('forget').onclick = async () => {
     note(e.message, 'bad');
   }
 };
+
+/* --- Auto-Edit / Render Reel: unlimited queued user media + batched AI matching + fast FFmpeg render --- */
+function syncTemplateSelect() {
+  const select = $('renderTemplate');
+  const history = (state && state.history) || [];
+  if (!history.length) {
+    select.replaceChildren();
+    selectedTemplate = '';
+    $('materialToolbar').hidden = !queuedFiles.length && !savedFiles.length;
+    return;
+  }
+  const prev = selectedTemplate || select.value;
+  const keep = history.some(h => h.name === prev) ? prev : history[0].name;
+  select.replaceChildren(...history.map(h => Object.assign(el('option', '', h.name), {value: h.name})));
+  select.value = keep;
+  if (selectedTemplate !== keep) {
+    selectedTemplate = keep;
+    loadSavedMaterial(keep);
+  }
+  $('materialToolbar').hidden = false;
+}
+
+async function loadSavedMaterial(name) {
+  if (!name) { savedFiles = []; return drawMaterialGrid(); }
+  try {
+    const info = await call('/api/material/list/' + encodeURIComponent(name));
+    savedFiles = info.files || [];
+    if (info.has_final && (!state || !state.render || state.render.state !== 'running')) showFinal(name);
+  } catch {
+    savedFiles = [];
+  }
+  drawMaterialGrid();
+}
+
+function addMaterialFiles(fileList) {
+  const allowed = /\.(jpe?g|png|webp|bmp|mp4|mov|m4v|webm|mkv|avi)$/i;
+  let added = 0;
+  for (const file of fileList || []) {
+    if (!allowed.test(file.name) && !/^image\/|^video\//.test(file.type || '')) continue;
+    const dup = queuedFiles.some(item => item.file.name === file.name && item.file.size === file.size && item.file.lastModified === file.lastModified);
+    if (dup) continue;
+    const isPhoto = (file.type || '').startsWith('image/') || /\.(jpe?g|png|webp|bmp)$/i.test(file.name);
+    queuedFiles.push({id: crypto.randomUUID ? crypto.randomUUID() : String(Date.now() + Math.random()), file, isPhoto, url: URL.createObjectURL(file)});
+    added++;
+  }
+  if (added) $('materialToolbar').hidden = false;
+  drawMaterialGrid();
+  if (added) say(`Added ${added} ${added === 1 ? 'file' : 'files'} (${queuedFiles.length + savedFiles.length} total).`);
+}
+
+function removeQueued(id) {
+  const idx = queuedFiles.findIndex(item => item.id === id);
+  if (idx >= 0) {
+    URL.revokeObjectURL(queuedFiles[idx].url);
+    queuedFiles.splice(idx, 1);
+    drawMaterialGrid();
+  }
+}
+
+async function removeSaved(fileName) {
+  if (!selectedTemplate) return;
+  try {
+    const r = await call('/api/material/delete', {template: selectedTemplate, file: fileName});
+    savedFiles = r.files || [];
+    drawMaterialGrid();
+  } catch (e) {
+    renderError(e.message, e.detail);
+  }
+}
+
+function formatSize(bytes) {
+  if (bytes >= 1024 * 1024) return (bytes / (1024 * 1024)).toFixed(1) + ' MB';
+  if (bytes >= 1024) return Math.round(bytes / 1024) + ' KB';
+  return bytes + ' B';
+}
+
+function drawMaterialGrid() {
+  const total = queuedFiles.length + savedFiles.length;
+  $('materialCount').textContent = `${total} ${total === 1 ? 'file' : 'files'}`;
+  $('clearMaterial').hidden = !queuedFiles.length;
+  $('materialGrid').hidden = !total;
+  const nodes = [];
+
+  for (const item of queuedFiles) {
+    const card = el('div', 'mat-card');
+    const thumb = item.isPhoto ? Object.assign(el('img'), {src: item.url, alt: ''}) : Object.assign(el('video'), {src: item.url, muted: true, preload: 'metadata'});
+    const meta = el('div', 'mat-meta');
+    meta.append(el('span', 'mat-name', item.file.name), el('small', '', (item.isPhoto ? 'Photo' : 'Video') + ' · ' + formatSize(item.file.size) + ' · New'));
+    const del = el('button', 'mat-del', '×');
+    del.type = 'button';
+    del.title = 'Remove ' + item.file.name;
+    del.setAttribute('aria-label', 'Remove ' + item.file.name);
+    del.onclick = () => removeQueued(item.id);
+    card.append(thumb, meta, del);
+    nodes.push(card);
+  }
+
+  for (const f of savedFiles) {
+    const card = el('div', 'mat-card saved');
+    const badge = el('div', 'mat-badge', f.kind === 'photo' ? 'IMG' : 'VID');
+    const meta = el('div', 'mat-meta');
+    meta.append(el('span', 'mat-name', f.name), el('small', '', (f.kind === 'photo' ? 'Photo' : 'Video') + ' · ' + formatSize(f.size) + ' · Saved'));
+    const del = el('button', 'mat-del', '×');
+    del.type = 'button';
+    del.title = 'Delete ' + f.name;
+    del.setAttribute('aria-label', 'Delete ' + f.name);
+    del.onclick = () => removeSaved(f.name);
+    card.append(badge, meta, del);
+    nodes.push(card);
+  }
+
+  $('materialGrid').replaceChildren(...nodes);
+}
+
+function renderError(message, detail) {
+  $('renderProblem').hidden = !message;
+  $('renderProblemText').textContent = message || '';
+  $('renderProblemMore').hidden = !detail;
+  $('renderProblemDetail').textContent = detail || '';
+}
+
+function setRenderProgress(stage, share, message, logs, running) {
+  $('renderStatus').hidden = false;
+  const idx = RENDER_STEPS.findIndex(([k]) => k === stage);
+  const label = (RENDER_STEPS[idx] || ['', stage])[1];
+  $('renderStageLabel').textContent = label + (running ? '…' : '');
+  $('renderMsg').textContent = message || '';
+  const total = RENDER_STEPS.length - 1;
+  const pct = stage === 'done' ? 100 : Math.max(0, Math.min(100, ((Math.max(0, idx) + (share || 0)) / total) * 100));
+  $('renderFill').style.width = pct + '%';
+  $('renderSteps').replaceChildren(...RENDER_STEPS.map(([k, title], i) => {
+    const cls = stage === 'done' || i < idx ? 'done' : i === idx && running ? 'now' : '';
+    return el('li', cls, title);
+  }));
+  const hasLogs = logs && logs.length > 0;
+  $('renderLogBox').hidden = !hasLogs;
+  if (hasLogs) $('renderLog').textContent = logs.join('\n');
+  $('autoGenerate').disabled = !!running || uploading;
+  $('renderStop').hidden = !running;
+}
+
+function showFinal(templateName) {
+  const safe = encodeURIComponent(templateName);
+  $('finalPanel').hidden = false;
+  const src = '/final/' + safe + '?t=' + Date.now();
+  if (!$('finalVideo').src || !$('finalVideo').src.includes('/final/' + safe)) {
+    $('finalVideo').src = src;
+  }
+  $('downloadFinal').href = '/final/' + safe + '?download=1';
+  $('openFinalFolder').onclick = () => act('/api/open', {name: templateName});
+}
+
+function drawRender(r) {
+  if (!r || uploading) return;
+  const running = r.state === 'running';
+  if (running) {
+    renderError('');
+    setRenderProgress(r.stage, r.share, r.message, r.logs, true);
+    renderShown = null;
+  } else if (renderShown !== (r.state + ':' + (r.started || ''))) {
+    renderShown = r.state + ':' + (r.started || '');
+    if (r.state === 'done') {
+      renderError('');
+      setRenderProgress('done', 1, r.seconds != null ? `Ready in ${clock(r.seconds)}` : 'Final reel ready!', r.logs, false);
+      if (r.result) {
+        selectedTemplate = r.result;
+        showFinal(r.result);
+        $('finalVideo').src = '/final/' + encodeURIComponent(r.result) + '?t=' + Date.now();
+        $('finalPanel').scrollIntoView({block: 'nearest', behavior: matchMedia('(prefers-reduced-motion:reduce)').matches ? 'auto' : 'smooth'});
+      }
+    } else if (r.state === 'failed') {
+      setRenderProgress(r.stage, r.share, 'Failed', r.logs, false);
+      renderError(r.error, r.detail);
+    } else if (r.state === 'stopped') {
+      setRenderProgress(r.stage, r.share, 'Stopped', r.logs, false);
+    }
+  }
+}
+
+$('materialInput').onchange = e => { addMaterialFiles(e.target.files); e.target.value = ''; };
+for (const kind of ['dragover', 'drop', 'dragleave']) $('materialDrop').addEventListener(kind, e => {
+  e.preventDefault();
+  $('materialDrop').classList.toggle('over', kind === 'dragover');
+  if (kind === 'drop') addMaterialFiles(e.dataTransfer.files);
+});
+$('clearMaterial').onclick = () => {
+  for (const item of queuedFiles) URL.revokeObjectURL(item.url);
+  queuedFiles = [];
+  drawMaterialGrid();
+};
+$('renderTemplate').onchange = e => {
+  selectedTemplate = e.target.value;
+  loadSavedMaterial(selectedTemplate);
+};
+$('renderStop').onclick = async () => {
+  try { await call('/api/render/stop', {}); } catch {}
+};
+
+$('autoGenerate').onclick = async () => {
+  renderError('');
+  const templateName = selectedTemplate || $('renderTemplate').value;
+  if (!templateName) {
+    return renderError('First recreate a Sample Reel (paste a link or pick a video on the left) so there is a template to edit onto.');
+  }
+  if (!queuedFiles.length && !savedFiles.length) {
+    return renderError('Add at least one photo or video to Your Material first.');
+  }
+  if (uploading) return;
+  uploading = true;
+  $('autoGenerate').disabled = true;
+  try {
+    if (queuedFiles.length) {
+      const total = queuedFiles.length;
+      const toUpload = [...queuedFiles];
+      for (let i = 0; i < toUpload.length; i++) {
+        const item = toUpload[i];
+        setRenderProgress('uploading', i / total, `Uploading ${i + 1}/${total}: ${item.file.name}`, [], true);
+        const r = await call('/api/material/upload', null, {
+          headers: {'X-Template': encodeURIComponent(templateName), 'X-Name': encodeURIComponent(item.file.name)},
+          body: item.file,
+        });
+        savedFiles = r.files || savedFiles;
+        URL.revokeObjectURL(item.url);
+        queuedFiles = queuedFiles.filter(q => q.id !== item.id);
+        drawMaterialGrid();
+      }
+      setRenderProgress('uploading', 1, `Uploaded ${total} ${total === 1 ? 'file' : 'files'}.`, [], true);
+    }
+    const res = await call('/api/render/start', {name: templateName});
+    uploading = false;
+    drawRender(res.render);
+    refresh();
+  } catch (e) {
+    uploading = false;
+    $('autoGenerate').disabled = false;
+    $('renderStop').hidden = true;
+    renderError(e.message, e.detail);
+  }
+};
+
 refresh();

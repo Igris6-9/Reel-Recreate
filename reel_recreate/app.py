@@ -20,14 +20,13 @@ from urllib.parse import unquote, urlsplit
 
 import keyring
 
-from . import ai, capcut, connect, library
+from . import ai, capcut, connect, library, render
 from .jobs import XML, Jobs, cover
 
 ROOT = Path(__file__).resolve().parents[1]
 STATIC = Path(__file__).parent / "static"
 TYPES = {".html": "text/html; charset=utf-8", ".css": "text/css; charset=utf-8", ".js": "text/javascript; charset=utf-8", ".svg": "image/svg+xml", ".jpg": "image/jpeg", ".png": "image/png", ".mp4": "video/mp4"}
 VIDEOS = {".mp4", ".mov", ".m4v", ".webm", ".mkv"}
-BIGGEST = 2 * 1024 ** 3
 SERVICE = "Reel Recreate"
 
 
@@ -88,8 +87,9 @@ def show_file(path):
         subprocess.Popen(["xdg-open", str(path.parent)])
 
 
-def handler(jobs, settings, token, port):
+def handler(jobs, settings, token, port, renderer=None):
     root = jobs.output.parent
+    renderer = renderer or render.RenderJobs()
     class Handler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
 
@@ -99,7 +99,7 @@ def handler(jobs, settings, token, port):
         def send(self, code, body, kind="application/json; charset=utf-8", extra=()):
             self.send_response(code)
             for k, v in (("Content-Type", kind), ("Content-Length", str(len(body))), ("Cache-Control", "no-store"), ("X-Content-Type-Options", "nosniff"),
-                         ("Content-Security-Policy", "default-src 'self'; frame-ancestors 'none'"), *extra):
+                         ("Content-Security-Policy", "default-src 'self'; img-src 'self' blob: data:; media-src 'self' blob:; frame-ancestors 'none'"), *extra):
                 self.send_header(k, v)
             self.end_headers()
             self.wfile.write(body)
@@ -119,16 +119,26 @@ def handler(jobs, settings, token, port):
                 if path == "/":
                     return self.send(200, (STATIC / "index.html").read_bytes().replace(b"__TOKEN__", token.encode()), TYPES[".html"])
                 if path == "/api/state":
-                    return self.json({"settings": settings.public(), "job": jobs.job, "history": jobs.history(), "output": str(jobs.output)})
+                    return self.json({"settings": settings.public(), "job": jobs.job, "history": jobs.history(), "output": str(jobs.output), "render": renderer.status()})
+                if path == "/api/render/status":
+                    return self.json({"render": renderer.status()})
+                if path.startswith("/api/material/list/"):
+                    folder = jobs.folder(path[19:])
+                    return self.json({"files": render.list_material(folder), "has_final": (folder / "final_reel.mp4").is_file()})
                 if path.startswith("/api/result/"):
                     return self.json(jobs.result(path[12:]))
                 if path == "/api/library":
                     return self.json([{"name": g["name"], "templates": [{**t, "cover": None, "formats": [{k: f[k] for k in ("id", "label", "aspect")} | {"preview": bool(f["preview"])}
                                                                                                         for f in t["formats"]]} for t in g["templates"]]} for g in library.groups(root)])
-                if m := re.fullmatch(r"/(cover|video)/([^/]+)", path):
+                if m := re.fullmatch(r"/(cover|video|final)/([^/]+)", path):
                     if mine := library.find(root, m[2]):
+                        if m[1] == "final":
+                            return self.json({"error": "Not found."}, 404)
                         return self.file(mine[0]["cover"] if m[1] == "cover" else mine[1]["preview"] or Path("-"))
                     folder = jobs.folder(m[2])
+                    if m[1] == "final":
+                        extra = [("Content-Disposition", 'attachment; filename="final_reel.mp4"')] if "download=1" in urlsplit(self.path).query else ()
+                        return self.file(folder / "final_reel.mp4", extra=extra)
                     if m[1] == "video":
                         return self.file(folder / "media/original-reel.mp4")
                     if not (folder / "media/cover.jpg").is_file():
@@ -140,7 +150,7 @@ def handler(jobs, settings, token, port):
             except ValueError as e:
                 self.json({"error": str(e)}, 404)
 
-        def file(self, path):
+        def file(self, path, extra=()):
             if not path.is_file():
                 return self.json({"error": "Not found."}, 404)
             size, kind = path.stat().st_size, TYPES.get(path.suffix, "application/octet-stream")
@@ -152,7 +162,7 @@ def handler(jobs, settings, token, port):
                     return self.send(416, b"", kind, [("Content-Range", f"bytes */{size}")])
             self.send_response(206 if m else 200)
             for k, v in (("Content-Type", kind), ("Content-Length", str(end - start + 1)), ("Accept-Ranges", "bytes"), ("X-Content-Type-Options", "nosniff"),
-                         ("Cache-Control", "no-store" if kind.startswith("text") else "private, max-age=3600")):
+                         ("Cache-Control", "no-store" if kind.startswith("text") else "private, max-age=3600"), *extra):
                 self.send_header(k, v)
             if m:
                 self.send_header("Content-Range", f"bytes {start}-{end}/{size}")
@@ -176,6 +186,8 @@ def handler(jobs, settings, token, port):
                 length = int(self.headers.get("Content-Length") or 0)
                 if path == "/api/upload":
                     return self.upload(length)
+                if path == "/api/material/upload":
+                    return self.upload_material(length)
                 if length > 100_000:
                     return self.json({"error": "That request is too large."}, 413)
                 data = json.loads(self.rfile.read(length) or b"{}")
@@ -213,6 +225,16 @@ def handler(jobs, settings, token, port):
                     raise ValueError("CapCut import is available for recreated reels.")
                 folder = jobs.folder(d.get("name") or "")
                 return self.json({"message": capcut.send(folder, folder.name)})
+            elif path == "/api/material/delete":
+                folder = jobs.folder(d.get("template") or "")
+                render.delete_material(folder, d.get("file") or "")
+                return self.json({"files": render.list_material(folder)})
+            elif path == "/api/render/start":
+                folder = jobs.folder(d.get("name") or "")
+                return self.json({"render": renderer.start(folder, settings.model)})
+            elif path == "/api/render/stop":
+                renderer.cancel()
+                return self.json({"render": renderer.status()})
             elif path == "/api/settings":
                 settings.save(d.get("provider") or "", d.get("model") or "", d.get("key"), d.get("url"))
             elif path == "/api/forget":
@@ -223,28 +245,51 @@ def handler(jobs, settings, token, port):
                 return self.json({"error": "Not found."}, 404)
             self.json({"settings": settings.public(), "job": jobs.job})
 
+        def _stream_to_disk(self, target, length):
+            """Write request body directly to disk in 1 MB chunks without buffering the full file in RAM."""
+            with open(target, "wb") as f:
+                left = length
+                while left > 0 and (part := self.rfile.read(min(left, 1 << 20))):
+                    f.write(part)
+                    left -= len(part)
+            return left
+
         def upload(self, length):
             name = unquote(self.headers.get("X-Name") or "Reel.mp4")
             kind = Path(name).suffix.lower()
             if kind not in VIDEOS:
                 raise ValueError("Choose a video file (MP4, MOV, WEBM or MKV).")
-            if not 0 < length <= BIGGEST:
-                raise ValueError("This video is empty or larger than 2 GB.")
+            if length <= 0:
+                raise ValueError("This video is empty.")
             if jobs.running():
                 raise ValueError("A reel is already being made. Stop it first or wait.")
             folder = jobs.work / uuid.uuid4().hex[:12]
             folder.mkdir()
             path = folder / ("reel" + kind)
-            with open(path, "wb") as f:
-                left = length
-                while left > 0 and (part := self.rfile.read(min(left, 1 << 20))):
-                    f.write(part)
-                    left -= len(part)
-            if left:
+            if self._stream_to_disk(path, length):
                 shutil.rmtree(folder, ignore_errors=True)
                 raise ValueError("The video did not arrive completely. Try again.")
             jobs.start(settings.model, file=path, title=Path(name).stem)
             self.json({"settings": settings.public(), "job": jobs.job})
+
+        def upload_material(self, length):
+            """Stream a user photo/video of any size into <template_folder>/user_material/."""
+            template = unquote(self.headers.get("X-Template") or "")
+            name = unquote(self.headers.get("X-Name") or "clip.mp4")
+            if length <= 0:
+                raise ValueError("This file is empty.")
+            folder = jobs.folder(template)
+            mat_dir = folder / "user_material"
+            mat_dir.mkdir(parents=True, exist_ok=True)
+            target = render.safe_filename(name, mat_dir)
+            try:
+                if self._stream_to_disk(target, length):
+                    target.unlink(missing_ok=True)
+                    raise ValueError("The file did not arrive completely. Try again.")
+            except OSError:
+                target.unlink(missing_ok=True)
+                raise
+            self.json({"saved": target.name, "files": render.list_material(folder)})
 
     return Handler
 
@@ -263,10 +308,10 @@ def serve(port=8990, data=ROOT, show=True):
     data = Path(data)
     token = secrets.token_urlsafe(24)
     (data / "work").mkdir(parents=True, exist_ok=True)
-    jobs, settings = Jobs(data / "work", data / "output"), Settings(data / "settings.json")
+    jobs, settings, renderer = Jobs(data / "work", data / "output"), Settings(data / "settings.json"), render.RenderJobs()
     server = Server(("127.0.0.1", port), BaseHTTPRequestHandler)
     port = server.server_address[1]
-    server.RequestHandlerClass = handler(jobs, settings, token, port)
+    server.RequestHandlerClass = handler(jobs, settings, token, port, renderer)
     print(f"Reel Recreate by IGR!S is running at http://127.0.0.1:{port}\nKeep this window open. Close it to stop.", flush=True)
     if show:
         webbrowser.open(f"http://127.0.0.1:{port}")

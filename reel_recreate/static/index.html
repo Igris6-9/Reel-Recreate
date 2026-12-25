@@ -15,13 +15,56 @@
 </header>
 
 <main>
-  <section id="startPanel" class="panel">
-    <h1>Recreate a reel</h1>
-    <form id="linkForm" class="row">
-      <input id="link" type="url" inputmode="url" autocomplete="off" aria-label="Reel link" placeholder="Paste an Instagram or YouTube link">
-      <button class="primary" type="submit">Recreate</button>
-    </form>
-    <label id="drop" class="drop"><input id="file" type="file" accept=".mp4,.mov,.m4v,.webm,.mkv,video/*"><span>or <b>choose a video</b>, or drop it here</span></label>
+  <div id="startGrid" class="start-grid">
+    <section id="startPanel" class="panel">
+      <h1>Recreate a reel</h1>
+      <form id="linkForm" class="row">
+        <input id="link" type="url" inputmode="url" autocomplete="off" aria-label="Reel link" placeholder="Paste an Instagram or YouTube link">
+        <button class="primary" type="submit">Recreate</button>
+      </form>
+      <label id="drop" class="drop"><input id="file" type="file" accept=".mp4,.mov,.m4v,.webm,.mkv,video/*"><span>or <b>choose a sample video</b>, or drop it here</span></label>
+    </section>
+
+    <section id="materialPanel" class="panel">
+      <div class="head tight">
+        <h2>Your Material (Photos &amp; Videos)</h2>
+        <span id="materialCount" class="count-pill">0 files</span>
+      </div>
+      <label id="materialDrop" class="drop material-drop">
+        <input id="materialInput" type="file" multiple accept="image/*,video/*,.mp4,.mov,.m4v,.webm,.mkv,.avi,.jpg,.jpeg,.png,.webp,.bmp">
+        <span><b>Add photos &amp; videos</b>, or drop multiple batches here</span>
+      </label>
+      <div id="materialToolbar" class="material-toolbar" hidden>
+        <label class="tpl-pick"><span>Template</span><select id="renderTemplate" aria-label="Target sample reel template"></select></label>
+        <button id="clearMaterial" type="button">Clear queued</button>
+      </div>
+      <div id="materialGrid" class="material-grid" hidden></div>
+      <div class="row material-actions">
+        <button id="autoGenerate" class="primary" type="button">Auto-Generate Final Reel</button>
+        <button id="renderStop" type="button" hidden>Stop</button>
+      </div>
+      <div id="renderStatus" class="render-status" hidden>
+        <div class="counts"><span id="renderStageLabel">Waiting</span><span id="renderMsg"></span></div>
+        <div class="bar"><span id="renderFill" class="fill"></span></div>
+        <ol id="renderSteps" class="render-steps"></ol>
+        <details id="renderLogBox" hidden><summary>Activity log</summary><pre id="renderLog"></pre></details>
+      </div>
+      <div id="renderProblem" class="render-problem" hidden role="alert">
+        <p id="renderProblemText"></p>
+        <details id="renderProblemMore" hidden><summary>Technical details</summary><pre id="renderProblemDetail"></pre></details>
+      </div>
+    </section>
+  </div>
+
+  <section id="finalPanel" class="panel" hidden>
+    <div class="head">
+      <h2>Final Auto-Edited Reel</h2>
+      <div class="row">
+        <a id="downloadFinal" class="btn primary" download="final_reel.mp4">Download final_reel.mp4</a>
+        <button id="openFinalFolder" type="button">Open folder</button>
+      </div>
+    </div>
+    <video id="finalVideo" playsinline controls preload="metadata"></video>
   </section>
 
   <section id="workPanel" class="panel" hidden>
