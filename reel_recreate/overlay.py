@@ -1,8 +1,14 @@
-"""Universal overlay-preserving & slot-detection engine for ANY reel.
+"""Universal overlay-preserving & slot-detection engine (v2) for ANY reel.
 
-Keeps original fonts, text sizes, colors, icons, buttons, progress bars, borders,
-polaroid/viewfinder frames, gradients, flashes, and static intro screens pixel-exact,
-replacing ONLY the background video / photo slots with user media.
+Supports:
+- Clean cut filtering & long-shot sub-cut splitting
+- 3-mode multi-frame shot classification: KEEP_ORIGINAL, SLOT_REPLACE, BG_REPLACE
+- Multi-panel grid/collage slots (2-up, 3-up, 2x2) + dark UI cards + polaroid/viewfinder frames
+- Global & section-grouped pixel-exact RGBA overlay extraction (exact fonts, sizes, colors, icons)
+- Animated bottom progress bar preservation
+- Warm flash / light-leak screen blending & fade-to-black ramps
+- Face-aware smart cropping & best-moment video trimming
+- Subtle Reinhard LAB color grading transfer
 """
 from __future__ import annotations
 
@@ -71,7 +77,6 @@ def split_long_shots(video_path, shots, fps, max_dur_s=3.5):
                 if prev_h is not None:
                     corr = float(cv2.compareHist(prev_h, hist, cv2.HISTCMP_CORREL))
                     if corr < 0.42 and (idx - splits[-1]) >= min_part and (b - idx) >= min_part:
-                        # Refine split to exact frame inside [prev_idx, idx].
                         best_f, best_diff = idx, -1.0
                         last_g = None
                         for j in range(max(a, prev_idx), min(b, idx + 1)):
@@ -103,11 +108,10 @@ def read_frame_at(cap, frame_idx):
 
 
 def _detect_dark_ui_slots(frame):
-    """Detect bright rectangular/rounded-rect photo cards sitting inside a dark UI screen (e.g. 'Who's watching?')."""
+    """Detect bright rectangular/rounded-rect photo cards sitting inside a dark UI screen."""
     h, w = frame.shape[:2]
     gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
-    dark_ratio = float((gray < 28).mean())
-    if dark_ratio < 0.50:
+    if float((gray < 28).mean()) < 0.50:
         return []
     bright = (gray > 35).astype(np.uint8) * 255
     bright = cv2.morphologyEx(bright, cv2.MORPH_CLOSE, np.ones((5, 5), np.uint8))
@@ -126,12 +130,10 @@ def _detect_dark_ui_slots(frame):
         if fill < 0.78:
             continue
         roi = gray[y:y + ch, x:x + cw]
-        # Must look like a photo/video card (not a flat white button or text line).
         if roi.std() < 18 or (roi > 235).mean() > 0.65 or (roi < 20).mean() > 0.45:
             continue
         radius = int(max(0, min(cw, ch) * 0.08)) if fill < 0.96 else 0
         slots.append({"x": int(x), "y": int(y), "w": int(cw), "h": int(ch), "radius": radius, "quad": None})
-    # Keep only card groups that share similar size when multiple cards are present (filters stray text/icons).
     if len(slots) >= 2:
         med_h = float(np.median([s["h"] for s in slots]))
         med_y = float(np.median([s["y"] for s in slots]))
@@ -139,6 +141,64 @@ def _detect_dark_ui_slots(frame):
         if len(aligned) >= 2:
             slots = aligned
     slots.sort(key=lambda s: (s["y"] // max(1, h // 10), s["x"]))
+    return slots
+
+
+def _detect_grid_slots(frame):
+    """Detect clean split-screen / collage grids (2-panel vertical/horizontal or 2x2 / 3-panel layouts)."""
+    h, w = frame.shape[:2]
+    bgr = frame.astype(np.float32)
+
+    def find_dividers(axis):
+        # Use max BGR channel diff so even equal-brightness color seams (e.g. red|green) are caught cleanly.
+        grad = np.abs(np.diff(bgr, axis=axis)).max(axis=-1)
+        line_score = grad.mean(axis=1 - axis)
+        length = bgr.shape[axis]
+        baseline = float(np.median(line_score)) + 1e-3
+        candidates = []
+        for frac in (1 / 3, 1 / 2, 2 / 3):
+            center = int(round(length * frac))
+            band = max(4, int(round(length * 0.03)))
+            lo, hi = max(1, center - band), min(len(line_score) - 1, center + band)
+            if hi <= lo:
+                continue
+            local = line_score[lo:hi]
+            peak_off = int(np.argmax(local))
+            peak_val = float(local[peak_off])
+            pos = lo + peak_off
+            edge_frac = float((grad[pos, :] > 18).mean()) if axis == 0 else float((grad[:, pos] > 18).mean())
+            if peak_val > max(14.0, baseline * 5.0) and edge_frac > 0.72:
+                if not any(abs(pos - prev) < length * 0.12 for prev in candidates):
+                    candidates.append(pos)
+        return sorted(candidates)
+
+    h_splits = find_dividers(axis=0)  # horizontal lines dividing rows
+    v_splits = find_dividers(axis=1)  # vertical lines dividing cols
+    if not h_splits and not v_splits:
+        return []
+    if len(h_splits) > 2 or len(v_splits) > 2:
+        return []
+
+    ys = [0, *h_splits, h]
+    xs = [0, *v_splits, w]
+    slots = []
+    for y0, y1 in zip(ys[:-1], ys[1:]):
+        for x0, x1 in zip(xs[:-1], xs[1:]):
+            # Inset slightly to keep crisp divider border untouched.
+            pad = 2
+            sx, sy = x0 + pad, y0 + pad
+            sw, sh = (x1 - pad) - sx, (y1 - pad) - sy
+            if sw < w * 0.18 or sh < h * 0.18:
+                return []
+            slots.append({"x": int(sx), "y": int(sy), "w": int(sw), "h": int(sh), "radius": 0, "quad": None})
+
+    if not (2 <= len(slots) <= 6):
+        return []
+    # Confirm panels actually differ in color/content (not an empty solid frame with a random line).
+    means = [frame[s["y"]:s["y"] + s["h"], s["x"]:s["x"] + s["w"]].mean(axis=(0, 1)) for s in slots]
+    max_pair_diff = max(float(np.abs(a - b).mean()) for i, a in enumerate(means) for b in means[i + 1:])
+    if max_pair_diff < 12.0:
+        return []
     return slots
 
 
@@ -214,11 +274,10 @@ def _shrink_quad(quad, px):
 
 
 def _slots_consistent(slot_sets):
-    """Verify detected slots persist consistently across multiple frames of a shot (prevents stray mid-frame boxes)."""
+    """Verify detected slots persist consistently across multiple frames of a shot."""
     non_empty = [s for s in slot_sets if s]
     if len(non_empty) < max(2, len(slot_sets) - 1):
         return []
-    # Require same slot count and similar position/size across agreed frames.
     counts = [len(s) for s in non_empty]
     target_n = max(set(counts), key=counts.count)
     matching = [s for s in non_empty if len(s) == target_n]
@@ -249,10 +308,10 @@ def classify_shots(video_path, shots, overrides=None):
                 continue
 
             dark_sets = [_detect_dark_ui_slots(f) for f in frames]
+            grid_sets = [_detect_grid_slots(f) for f in frames]
             framed_sets = [_detect_framed_slot(f) for f in frames]
-            slots = _slots_consistent(dark_sets) or _slots_consistent(framed_sets)
+            slots = _slots_consistent(dark_sets) or _slots_consistent(grid_sets) or _slots_consistent(framed_sets)
 
-            # Evaluate static graphic/logo intro on middle frame.
             mid_f = frames[len(frames) // 2]
             gray = cv2.cvtColor(mid_f, cv2.COLOR_BGR2GRAY)
             uniform_dark = float((gray < 24).mean()) > 0.72
@@ -286,13 +345,14 @@ def classify_shots(video_path, shots, overrides=None):
                 "slots": slots if mode == "SLOT_REPLACE" else [],
                 "color_stats": color_stats,
                 "moody": float(gray.mean()) < 95,
+                "median_luma": round(float(gray.mean()), 2),
             })
     finally:
         cap.release()
     return results
 
 
-def _remove_tiny_specks(mask_u8, min_area=12):
+def _remove_tiny_specks(mask_u8, min_area=14):
     """Drop tiny isolated noise specks while keeping real punctuation/dots near letters."""
     num, labels, stats, _ = cv2.connectedComponentsWithStats((mask_u8 > 0).astype(np.uint8))
     big = np.zeros(mask_u8.shape, dtype=np.uint8)
@@ -310,12 +370,53 @@ def _remove_tiny_specks(mask_u8, min_area=12):
     return keep
 
 
-def extract_persistent_overlay(video_path, bg_shots, out_png):
-    """Extract a pixel-exact RGBA overlay of static UI elements (exact original fonts, sizes, colors, icons, bars).
+def _extract_overlay_from_frames(frames, out_png=None, spread_thr=50):
+    """Core IQR temporal RGBA overlay extractor from a list of diverse BGR frames."""
+    if len(frames) < 2:
+        return None
+    stack = np.stack([f.astype(np.float32) for f in frames], axis=0)
+    h, w = stack.shape[1:3]
+    med = np.median(stack, axis=0)
+    if len(frames) == 2:
+        spread = np.abs(stack[1] - stack[0]).max(axis=-1)
+        thr = min(spread_thr, 28)
+    else:
+        p25 = np.percentile(stack, 25, axis=0)
+        p75 = np.percentile(stack, 75, axis=0)
+        spread = (p75 - p25).max(axis=-1)
+        thr = spread_thr
 
-    Uses robust IQR (p75 - p25) across diverse BG_REPLACE shots so outlier shots (like
-    flashes, light leaks, or pre-HUD intros) never break extraction.
-    """
+    med_u8 = np.clip(med, 0, 255).astype(np.uint8)
+    gray = cv2.cvtColor(med_u8, cv2.COLOR_BGR2GRAY)
+    edges = cv2.Canny(gray, 35, 110)
+    near_edge = cv2.dilate((edges > 0).astype(np.uint8), np.ones((3, 3), np.uint8)) > 0
+    hsv = cv2.cvtColor(med_u8, cv2.COLOR_BGR2HSV)
+    accent = (hsv[..., 1] > 110) & (hsv[..., 2] > 90)
+    bright_ui = gray > 175
+
+    hud_band = np.zeros((h, w), bool)
+    hud_band[: int(h * 0.24), :] = True
+    hud_band[int(h * 0.78) :, :] = True
+
+    tight_static = spread < min(thr, 30)
+    bright_static = (spread < thr) & bright_ui
+    raw_mask = hud_band & ((tight_static & (near_edge | accent)) | bright_static)
+    raw_u8 = _remove_tiny_specks((raw_mask.astype(np.uint8)) * 255, min_area=14)
+
+    coverage = float((raw_u8 > 0).mean())
+    if coverage < 0.0005 or coverage > 0.35:
+        return None
+
+    alpha = cv2.GaussianBlur(raw_u8.astype(np.float32), (3, 3), 0.65)
+    alpha = np.clip(alpha * 1.15, 0, 255).astype(np.uint8)
+    rgba = np.dstack([med_u8, alpha])
+    if out_png is not None:
+        cv2.imwrite(str(out_png), rgba)
+    return rgba
+
+
+def extract_persistent_overlay(video_path, bg_shots, out_png):
+    """Extract a single global pixel-exact RGBA overlay across BG_REPLACE shots."""
     if len(bg_shots) < 3:
         return None
     cap = cv2.VideoCapture(str(video_path))
@@ -324,69 +425,134 @@ def extract_persistent_overlay(video_path, bg_shots, out_png):
     try:
         step = max(1, len(bg_shots) // 12)
         picked = bg_shots[::step][:12]
-        shot_meds = []
-        for s in picked:
-            a, b = s["start_frame"], s["end_frame"]
-            f = read_frame_at(cap, a + (b - a) // 2)
+        frames = [read_frame_at(cap, s["start_frame"] + (s["end_frame"] - s["start_frame"]) // 2) for s in picked]
+        frames = [f for f in frames if f is not None]
+        rgba = _extract_overlay_from_frames(frames, out_png=out_png)
+        return Path(out_png) if rgba is not None else None
+    finally:
+        cap.release()
+
+
+def _hud_signature(frame):
+    """Compact signature of top + bottom HUD regions to cluster shots sharing the same UI layout."""
+    h, w = frame.shape[:2]
+    top = cv2.resize(frame[: int(h * 0.24)], (64, 18), interpolation=cv2.INTER_AREA)
+    bot = cv2.resize(frame[int(h * 0.78) :], (64, 18), interpolation=cv2.INTER_AREA)
+    band = np.vstack([top, bot])
+    gray = cv2.cvtColor(band, cv2.COLOR_BGR2GRAY)
+    return (cv2.Canny(gray, 40, 120) > 0).astype(np.float32)
+
+
+def extract_grouped_overlays(video_path, bg_shots, out_dir):
+    """Extract section-specific RGBA overlays so reels with multiple HUD layouts preserve EVERY section accurately.
+
+    Returns a list of RGBA numpy arrays (global overlay first if found, then distinct group overlays).
+    """
+    out_dir = Path(out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    if len(bg_shots) < 2:
+        return []
+    cap = cv2.VideoCapture(str(video_path))
+    if not cap.isOpened():
+        return []
+    try:
+        # Load one representative mid-frame per BG_REPLACE shot (capped at 16 evenly spaced shots).
+        step = max(1, len(bg_shots) // 16)
+        sampled = bg_shots[::step][:16]
+        items = []
+        for s in sampled:
+            f = read_frame_at(cap, s["start_frame"] + (s["end_frame"] - s["start_frame"]) // 2)
             if f is not None:
-                shot_meds.append(f.astype(np.float32))
-        if len(shot_meds) < 3:
+                items.append((f, _hud_signature(f)))
+        if len(items) < 2:
+            return []
+
+        overlays = []
+        # 1) Global overlay across all sampled shots (when >= 3 shots).
+        if len(items) >= 3:
+            glob = _extract_overlay_from_frames([f for f, _ in items], out_png=out_dir / "overlay_global.png")
+            if glob is not None:
+                overlays.append(glob)
+
+        # 2) Cluster shots by HUD edge similarity (handles multi-chapter / multi-UI reels!).
+        clusters: list[list[tuple[np.ndarray, np.ndarray]]] = []
+        for frame, sig in items:
+            placed = False
+            for cl in clusters:
+                ref_sig = cl[0][1]
+                denom = max(1.0, float(np.linalg.norm(ref_sig) * np.linalg.norm(sig)))
+                sim = float((ref_sig * sig).sum() / denom)
+                if sim > 0.42:
+                    cl.append((frame, sig))
+                    placed = True
+                    break
+            if not placed:
+                clusters.append([(frame, sig)])
+
+        for idx, cl in enumerate(clusters):
+            if len(cl) < 2:
+                continue
+            ov = _extract_overlay_from_frames([f for f, _ in cl], out_png=out_dir / f"overlay_grp_{idx}.png")
+            if ov is None:
+                continue
+            # Skip group overlay if nearly identical to global overlay.
+            if overlays:
+                m_new = ov[..., 3] > 140
+                m_glob = overlays[0][..., 3] > 140
+                inter = float((m_new & m_glob).sum())
+                union = max(1.0, float((m_new | m_glob).sum()))
+                if inter / union > 0.72:
+                    continue
+            overlays.append(ov)
+        return overlays
+    finally:
+        cap.release()
+
+
+def best_overlay_for_shot(video_path, start_frame, end_frame, overlays, max_diff=45.0):
+    """Return the single best-matching RGBA overlay visible on this shot, or None."""
+    if not overlays:
+        return None
+    cap = cv2.VideoCapture(str(video_path))
+    try:
+        frame = read_frame_at(cap, (start_frame + end_frame) // 2)
+        if frame is None:
             return None
-
-        stack = np.stack(shot_meds, axis=0)
-        h, w = stack.shape[1:3]
-        med = np.median(stack, axis=0)
-        p25 = np.percentile(stack, 25, axis=0)
-        p75 = np.percentile(stack, 75, axis=0)
-        spread = (p75 - p25).max(axis=-1)
-
-        med_u8 = np.clip(med, 0, 255).astype(np.uint8)
-        gray = cv2.cvtColor(med_u8, cv2.COLOR_BGR2GRAY)
-        edges = cv2.Canny(gray, 35, 110)
-        near_edge = cv2.dilate((edges > 0).astype(np.uint8), np.ones((5, 5), np.uint8)) > 0
-
-        hsv = cv2.cvtColor(med_u8, cv2.COLOR_BGR2HSV)
-        accent = (hsv[..., 1] > 110) & (hsv[..., 2] > 90)
-        bright_ui = gray > 150
-
-        hud_band = np.zeros((h, w), bool)
-        hud_band[: int(h * 0.24), :] = True
-        hud_band[int(h * 0.78) :, :] = True
-
-        raw_mask = (spread < 50) & ((near_edge & hud_band) | (bright_ui & hud_band) | (accent & hud_band))
-        raw_u8 = _remove_tiny_specks((raw_mask.astype(np.uint8)) * 255, min_area=14)
-
-        coverage = float((raw_u8 > 0).mean())
-        if coverage < 0.0005 or coverage > 0.35:
-            return None
-
-        alpha = cv2.GaussianBlur(raw_u8.astype(np.float32), (3, 3), 0.65)
-        alpha = np.clip(alpha * 1.15, 0, 255).astype(np.uint8)
-        rgba = np.dstack([med_u8, alpha])
-        cv2.imwrite(str(out_png), rgba)
-        return Path(out_png)
+        best_ov, best_score = None, max_diff
+        for ov in overlays:
+            mask = ov[..., 3] > 140
+            if int(mask.sum()) < 50:
+                continue
+            f = cover_crop(frame, ov.shape[1], ov.shape[0], smart=False) if frame.shape[:2] != ov.shape[:2] else frame
+            diff = float(np.abs(f[mask].astype(np.float32) - ov[..., :3][mask].astype(np.float32)).mean())
+            if diff < best_score:
+                best_score = diff
+                best_ov = ov
+        return best_ov
     finally:
         cap.release()
 
 
 def shot_has_overlay(video_path, start_frame, end_frame, overlay_rgba):
-    """Return True when the persistent overlay is actually visible on this shot."""
-    if overlay_rgba is None:
-        return False
-    mask = overlay_rgba[..., 3] > 140
-    if int(mask.sum()) < 50:
-        return False
-    cap = cv2.VideoCapture(str(video_path))
-    try:
-        frame = read_frame_at(cap, (start_frame + end_frame) // 2)
-        if frame is None:
-            return False
-        if frame.shape[:2] != overlay_rgba.shape[:2]:
-            frame = cover_crop(frame, overlay_rgba.shape[1], overlay_rgba.shape[0])
-        diff = np.abs(frame[mask].astype(np.float32) - overlay_rgba[..., :3][mask].astype(np.float32)).mean()
-        return bool(diff < 45.0)
-    finally:
-        cap.release()
+    """Return True when the given persistent overlay is actually visible on this shot."""
+    return best_overlay_for_shot(video_path, start_frame, end_frame, [overlay_rgba]) is not None
+
+
+def blend_flash_from_original(user_frame, orig_frame, baseline_luma):
+    """Screen-blend sudden bright white/orange flash spikes or light leaks from original reel onto user footage."""
+    if orig_frame is None or baseline_luma is None:
+        return user_frame
+    orig_luma = float(cv2.cvtColor(orig_frame, cv2.COLOR_BGR2GRAY).mean())
+    jump = orig_luma - float(baseline_luma)
+    if jump < 42.0:
+        return user_frame
+    # Smooth intensity in [0, 0.72] scaled by brightness spike above shot baseline.
+    strength = min(0.72, (jump - 38.0) / 110.0)
+    tint = orig_frame.mean(axis=(0, 1)).astype(np.float32)  # BGR average glow color (white or warm orange!)
+    a = user_frame.astype(np.float32) / 255.0
+    b = (tint[None, None, :] / 255.0) * strength
+    screened = 1.0 - (1.0 - a) * (1.0 - b)
+    return np.clip(screened * 255.0, 0, 255).astype(np.uint8)
 
 
 def find_progress_bar_rows(video_path, bg_shots):

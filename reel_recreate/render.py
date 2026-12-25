@@ -406,8 +406,26 @@ def _find_audio(folder):
     return None
 
 
+def _wrap_text(draw, text, font, max_width):
+    """Word-wrap long captions cleanly so text never clips past the frame edges."""
+    words = text.split()
+    if not words:
+        return [text]
+    lines, cur = [], words[0]
+    for word in words[1:]:
+        trial = f"{cur} {word}"
+        bbox = draw.textbbox((0, 0), trial, font=font)
+        if (bbox[2] - bbox[0]) <= max_width:
+            cur = trial
+        else:
+            lines.append(cur)
+            cur = word
+    lines.append(cur)
+    return lines
+
+
 def _make_caption_png(row, size, out_path):
-    """Render one caption as a transparent PNG using Pillow (fallback only when no pixel-exact overlay exists)."""
+    """Render one caption as a transparent PNG using Pillow with safe word-wrapping and shadow."""
     w, h = size
     im = Image.new("RGBA", (w, h), (0, 0, 0, 0))
     draw = ImageDraw.Draw(im)
@@ -417,18 +435,50 @@ def _make_caption_png(row, size, out_path):
         font_name = fonts.choose(font_name or "", like="helvetica-bold")["used"]
     path, index, _ = installed[font_name]
     px_size = max(16, int(round(float(row.get("size") or 56))))
+    max_width = int(w * 0.86)
     font = ImageFont.truetype(path, px_size, index=index)
+    lines = _wrap_text(draw, row["text"], font, max_width)
+    # If even wrapping creates > 4 lines, shrink font cleanly to fit.
+    while len(lines) > 4 and px_size > 20:
+        px_size = int(px_size * 0.85)
+        font = ImageFont.truetype(path, px_size, index=index)
+        lines = _wrap_text(draw, row["text"], font, max_width)
     color = (row.get("color") or "#FFFFFF").lstrip("#")
     if len(color) != 6:
         color = "FFFFFF"
     rgb = tuple(int(color[i:i + 2], 16) for i in (0, 2, 4))
-    x = float(row.get("x") or w / 2)
     y = float(row.get("y") or h / 2)
-    text = row["text"]
     stroke = max(1, px_size // 20)
-    draw.text((x + 2, y + 2), text, font=font, fill=(0, 0, 0, 175), anchor="ls", stroke_width=stroke, stroke_fill=(0, 0, 0, 175))
-    draw.text((x, y), text, font=font, fill=(*rgb, 255), anchor="ls")
+    line_h = px_size * 1.22
+    start_y = y - (len(lines) - 1) * line_h / 2
+    for i, line in enumerate(lines):
+        bbox = draw.textbbox((0, 0), line, font=font)
+        lw = bbox[2] - bbox[0]
+        raw_x = float(row.get("x") or (w - lw) / 2)
+        if len(lines) > 1 or raw_x + lw > w * 0.95 or raw_x < w * 0.03:
+            lx = (w - lw) / 2
+        else:
+            lx = raw_x
+        ly = start_y + i * line_h
+        draw.text((lx + 2, ly + 2), line, font=font, fill=(0, 0, 0, 185), anchor="ls", stroke_width=stroke, stroke_fill=(0, 0, 0, 185))
+        draw.text((lx, ly), line, font=font, fill=(*rgb, 255), anchor="ls")
     im.save(out_path, format="PNG")
+
+
+def _caption_covered_by_overlay(row, size, overlay_rgba):
+    """Return True when a preserved RGBA overlay already contains pixel-exact text/UI at this caption's region."""
+    if overlay_rgba is None:
+        return False
+    w, h = size
+    x = int(max(0, min(w - 1, float(row.get("x") or w / 2))))
+    y = int(max(0, min(h - 1, float(row.get("y") or h / 2))))
+    sz = max(20, int(round(float(row.get("size") or 40))))
+    x0, x1 = max(0, x - 20), min(w, x + max(120, sz * len(row.get("text") or "") // 2))
+    y0, y1 = max(0, y - sz - 10), min(h, y + 18)
+    if x1 <= x0 or y1 <= y0:
+        return False
+    alpha_hit = float((overlay_rgba[y0:y1, x0:x1, 3] > 140).mean())
+    return alpha_hit > 0.035
 
 
 def _render_segment(clip, duration_s, size, fps_str, out_path, tmp_dir, idx):
@@ -487,23 +537,35 @@ def render_final_reel(folder, match_plan, model_progress=lambda stage, share, ms
         bg_entries = [e for e in entries if e.get("mode", "BG_REPLACE") == "BG_REPLACE" and "start_frame" in e]
         has_frame_modes = any("mode" in e for e in entries) and orig_video.is_file()
 
-        # Extract pixel-exact persistent RGBA overlay across BG_REPLACE shots (exact original fonts/colors/icons/progress bar!).
-        persistent_rgba = None
+        # Extract global + section-grouped pixel-exact RGBA overlays across BG_REPLACE shots!
+        group_overlays = []
         scrim_rgba = None
         bar_band = None
-        if has_frame_modes and len(bg_entries) >= 3:
-            model_progress("rendering", 0.04, "Extracting original overlays (fonts, icons, progress bar)...")
-            ov_path = overlay.extract_persistent_overlay(orig_video, bg_entries, tmp_dir / "persistent_overlay.png")
-            if ov_path and ov_path.is_file():
-                raw_ov = cv2.imread(str(ov_path), cv2.IMREAD_UNCHANGED)
+        if has_frame_modes and len(bg_entries) >= 2:
+            model_progress("rendering", 0.04, "Extracting original overlays (global & section-wise)...")
+            raw_list = overlay.extract_grouped_overlays(orig_video, bg_entries, tmp_dir / "overlays")
+            for raw_ov in raw_list:
                 if raw_ov is not None and raw_ov.shape[2] == 4:
                     if raw_ov.shape[:2] != (h, w):
                         raw_ov = cv2.resize(raw_ov, (w, h), interpolation=cv2.INTER_AREA)
-                    persistent_rgba = raw_ov
-                    scrim_rgba = overlay.compute_bottom_scrim(w, h, top_alpha=0.18, bottom_alpha=0.40)
-                    bar_band = overlay.find_progress_bar_rows(orig_video, bg_entries)
+                    group_overlays.append(raw_ov)
+            if group_overlays:
+                scrim_rgba = overlay.compute_bottom_scrim(w, h, top_alpha=0.18, bottom_alpha=0.40)
+                bar_band = overlay.find_progress_bar_rows(orig_video, bg_entries)
+
+        # Track per-frame end-fade opacity from report["effects"] so fades-to/from-black stay exact.
+        fade_map: dict[int, float] = {}
+        for eff in report.get("effects") or []:
+            keys = eff.get("keys") or []
+            if len(keys) >= 2:
+                xs = [k[0] for k in keys]
+                ys = [float(k[1]) / 100.0 for k in keys]
+                st_f, en_f = int(eff["start"]), int(eff["end"])
+                for local_f in range(max(0, en_f - st_f)):
+                    fade_map[st_f + local_f] = float(np.interp(local_f, xs, ys))
 
         seg_paths = []
+        uncovered_captions = []
         orig_cap = cv2.VideoCapture(str(orig_video)) if has_frame_modes else None
         try:
             for idx, entry in enumerate(entries, 1):
@@ -531,7 +593,7 @@ def render_final_reel(folder, match_plan, model_progress=lambda stage, share, ms
                             ok, f = orig_cap.read()
                             if not ok or f is None:
                                 f = np.zeros((h, w, 3), np.uint8)
-                            yield overlay.cover_crop(f, w, h) if f.shape[:2] != (h, w) else f
+                            yield overlay.cover_crop(f, w, h, smart=False) if f.shape[:2] != (h, w) else f
                     _render_raw_segment(keep_gen(), fps_str, (w, h), seg_path)
 
                 elif mode == "SLOT_REPLACE" and entry.get("slots"):
@@ -554,7 +616,7 @@ def render_final_reel(folder, match_plan, model_progress=lambda stage, share, ms
                                 if not ok or of is None:
                                     of = np.zeros((h, w, 3), np.uint8)
                                 if of.shape[:2] != (h, w):
-                                    of = overlay.cover_crop(of, w, h)
+                                    of = overlay.cover_crop(of, w, h, smart=False)
                                 user_frames = [rd(i, count, fps_f) for rd in rds]
                                 yield overlay.composite_into_slots(of, user_frames, sl)
                         _render_raw_segment(slot_gen(), fps_str, (w, h), seg_path)
@@ -563,38 +625,49 @@ def render_final_reel(folder, match_plan, model_progress=lambda stage, share, ms
                             cl()
 
                 else:
-                    # BG_REPLACE: best-moment user clip + subtle original color grade + pixel-exact preserved RGBA overlay.
-                    use_ov = persistent_rgba is not None and overlay.shot_has_overlay(orig_video, a, b, persistent_rgba)
+                    # BG_REPLACE: best-moment clip + LAB grade + best group overlay + flash/light-leak blend + fade!
+                    chosen_ov = overlay.best_overlay_for_shot(orig_video, a, b, group_overlays)
+                    use_ov = chosen_ov is not None
+                    # Queue non-covered single-shot captions (lyric/quote reels!) without double-drawing HUD text.
+                    for row in report.get("text") or []:
+                        if row["start"] < b and row["end"] > a:
+                            if not _caption_covered_by_overlay(row, (w, h), chosen_ov):
+                                uncovered_captions.append({**row, "start": max(a, row["start"]), "end": min(b, row["end"])})
                     model_progress("rendering", share, f"Scene {idx}/{len(entries)}: {entry['clip_name']}" + (" (overlay preserved)" if use_ov else ""))
                     rd, cl = _open_clip_reader(
                         {"path": folder / "user_material" / entry["clip_name"], "kind": entry["clip_kind"]},
                         entry.get("start_s_trim", 0.0),
                     )
                     cstats = entry.get("color_stats")
+                    base_luma = entry.get("median_luma")
                     try:
-                        def bg_gen(start_f=a, count=n_frames, r_fn=rd, stats=cstats, with_ov=use_ov, b_band=bar_band):
-                            if with_ov and b_band:
-                                orig_cap.set(cv2.CAP_PROP_POS_FRAMES, start_f)
+                        def bg_gen(start_f=a, count=n_frames, r_fn=rd, stats=cstats, ov_img=chosen_ov, b_band=bar_band, bl=base_luma):
+                            orig_cap.set(cv2.CAP_PROP_POS_FRAMES, start_f)
                             for i in range(count):
                                 uf = r_fn(i, count, fps_f)
                                 if uf is None:
                                     uf = np.zeros((h, w, 3), np.uint8)
-                                frame = overlay.cover_crop(uf, w, h)
+                                frame = overlay.cover_crop(uf, w, h, smart=True)
                                 if stats:
                                     frame = overlay.apply_color_grade(frame, stats, strength=0.35)
-                                if with_ov:
+                                ok, of = orig_cap.read()
+                                if ok and of is not None:
+                                    if of.shape[:2] != (h, w):
+                                        of = overlay.cover_crop(of, w, h, smart=False)
+                                    # Preserve bright white/warm flash spikes & light leaks dynamically!
+                                    frame = overlay.blend_flash_from_original(frame, of, bl)
+                                if ov_img is not None:
                                     frame = _blend_rgba(frame, scrim_rgba)
-                                    frame = _blend_rgba(frame, persistent_rgba)
-                                    if b_band:
-                                        ok, of = orig_cap.read()
-                                        if ok and of is not None:
-                                            if of.shape[:2] != (h, w):
-                                                of = overlay.cover_crop(of, w, h)
-                                            y0, y1 = b_band
-                                            strip = of[y0:y1]
-                                            shsv = cv2.cvtColor(strip, cv2.COLOR_BGR2HSV)
-                                            acc = (shsv[..., 1] > 110) & (shsv[..., 2] > 90)
-                                            frame[y0:y1][acc] = strip[acc]
+                                    frame = _blend_rgba(frame, ov_img)
+                                    if b_band and ok and of is not None:
+                                        y0, y1 = b_band
+                                        strip = of[y0:y1]
+                                        shsv = cv2.cvtColor(strip, cv2.COLOR_BGR2HSV)
+                                        acc = (shsv[..., 1] > 110) & (shsv[..., 2] > 90)
+                                        frame[y0:y1][acc] = strip[acc]
+                                fade_a = fade_map.get(start_f + i, 0.0)
+                                if fade_a > 0.01:
+                                    frame = (frame.astype(np.float32) * (1.0 - min(1.0, fade_a))).astype(np.uint8)
                                 yield frame
                         _render_raw_segment(bg_gen(), fps_str, (w, h), seg_path)
                     finally:
@@ -616,12 +689,12 @@ def render_final_reel(folder, match_plan, model_progress=lambda stage, share, ms
         if r.returncode:
             raise RuntimeError(f"FFmpeg concat failed: {r.stderr.strip()[-250:]}")
 
-        # Only draw fallback Pillow captions when NO pixel-exact overlay was extracted (legacy/simple reels).
+        # Draw wrapped Pillow captions ONLY for captions not already preserved inside a pixel-exact RGBA overlay!
         overlays = []
-        text_rows = report.get("text") or []
-        if text_rows and persistent_rgba is None and not has_frame_modes:
-            model_progress("rendering", 0.80, f"Adding {len(text_rows)} text captions...")
-            for i, row in enumerate(text_rows):
+        cap_rows = (report.get("text") or []) if not has_frame_modes else uncovered_captions
+        if cap_rows:
+            model_progress("rendering", 0.80, f"Adding {len(cap_rows)} wrapped text caption(s)...")
+            for i, row in enumerate(cap_rows):
                 png = tmp_dir / f"cap_{i:03d}.png"
                 try:
                     _make_caption_png(row, (w, h), png)
@@ -791,6 +864,7 @@ class RenderJobs:
                     "slot_clips": slot_clips,
                     "slot_starts": slot_starts,
                     "color_stats": s.get("color_stats"),
+                    "median_luma": s.get("median_luma"),
                     "texts": s["texts"],
                     "clip_index": c["index"],
                     "clip_name": c["name"],
