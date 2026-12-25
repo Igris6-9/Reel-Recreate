@@ -188,6 +188,8 @@ def _build_scenes(plan, report, folder):
     raw_shots = report.get("shots") or [[0, frames]]
     cleaned = overlay.clean_shots(raw_shots, frames, fps)
     ref_video = Path(folder) / "media/original-reel.mp4"
+    if ref_video.is_file():
+        cleaned = overlay.split_long_shots(ref_video, cleaned, fps)
     overrides = overlay.load_shot_overrides(folder)
     classified = overlay.classify_shots(ref_video, cleaned, overrides) if ref_video.is_file() else [
         {"scene": i, "start_frame": a, "end_frame": b, "auto_mode": "BG_REPLACE", "mode": "BG_REPLACE", "slots": [], "color_stats": None, "moody": False}

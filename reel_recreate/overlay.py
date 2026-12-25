@@ -8,12 +8,11 @@ from __future__ import annotations
 
 import json
 from fractions import Fraction
+from functools import lru_cache
 from pathlib import Path
 
 import cv2
 import numpy as np
-
-from . import media
 
 MODES = ("KEEP_ORIGINAL", "SLOT_REPLACE", "BG_REPLACE")
 
@@ -43,6 +42,60 @@ def clean_shots(shots, frames, fps, min_dur_s=0.35):
     return merged
 
 
+def split_long_shots(video_path, shots, fps, max_dur_s=3.5):
+    """Re-check long shots for missed hard cuts (e.g. dark UI -> hero -> first video clip)."""
+    fps_f = float(fps)
+    min_part = max(12, int(round(0.9 * fps_f)))
+    max_f = int(round(max_dur_s * fps_f))
+    step = max(2, int(round(fps_f / 6)))
+    cap = cv2.VideoCapture(str(video_path))
+    if not cap.isOpened():
+        return shots
+    out = []
+    try:
+        for a, b in shots:
+            if (b - a) <= max_f:
+                out.append([a, b])
+                continue
+            prev_h = None
+            prev_idx = a
+            splits = [a]
+            for idx in range(a, b, step):
+                f = read_frame_at(cap, idx)
+                if f is None:
+                    continue
+                small = cv2.resize(f, (96, 96), interpolation=cv2.INTER_AREA)
+                hsv = cv2.cvtColor(small, cv2.COLOR_BGR2HSV)
+                hist = cv2.calcHist([hsv], [0, 1, 2], None, [12, 4, 4], [0, 180, 0, 256, 0, 256])
+                cv2.normalize(hist, hist)
+                if prev_h is not None:
+                    corr = float(cv2.compareHist(prev_h, hist, cv2.HISTCMP_CORREL))
+                    if corr < 0.42 and (idx - splits[-1]) >= min_part and (b - idx) >= min_part:
+                        # Refine split to exact frame inside [prev_idx, idx].
+                        best_f, best_diff = idx, -1.0
+                        last_g = None
+                        for j in range(max(a, prev_idx), min(b, idx + 1)):
+                            fj = read_frame_at(cap, j)
+                            if fj is None:
+                                continue
+                            g = cv2.resize(cv2.cvtColor(fj, cv2.COLOR_BGR2GRAY), (64, 64)).astype(np.float32)
+                            if last_g is not None:
+                                d = float(np.abs(g - last_g).mean())
+                                if d > best_diff:
+                                    best_diff = d
+                                    best_f = j
+                            last_g = g
+                        splits.append(best_f)
+                prev_h = hist
+                prev_idx = idx
+            splits.append(b)
+            for s0, s1 in zip(splits[:-1], splits[1:]):
+                out.append([s0, s1])
+    finally:
+        cap.release()
+    return out
+
+
 def read_frame_at(cap, frame_idx):
     cap.set(cv2.CAP_PROP_POS_FRAMES, max(0, int(frame_idx)))
     ok, f = cap.read()
@@ -54,32 +107,37 @@ def _detect_dark_ui_slots(frame):
     h, w = frame.shape[:2]
     gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
     dark_ratio = float((gray < 28).mean())
-    if dark_ratio < 0.45:
+    if dark_ratio < 0.50:
         return []
-    # Find bright regions that are non-text cards (substantial area & roughly square/rectangular).
-    bright = (gray > 38).astype(np.uint8) * 255
-    bright = cv2.morphologyEx(bright, cv2.MORPH_CLOSE, np.ones((7, 7), np.uint8))
+    bright = (gray > 35).astype(np.uint8) * 255
+    bright = cv2.morphologyEx(bright, cv2.MORPH_CLOSE, np.ones((5, 5), np.uint8))
+    bright = cv2.morphologyEx(bright, cv2.MORPH_OPEN, np.ones((5, 5), np.uint8))
     contours, _ = cv2.findContours(bright, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
     slots = []
     for c in contours:
         x, y, cw, ch = cv2.boundingRect(c)
         area = cw * ch
-        if area < (w * h * 0.008) or area > (w * h * 0.55):
+        if area < (w * h * 0.008) or area > (w * h * 0.30):
             continue
         aspect = cw / max(1, ch)
-        if not (0.55 <= aspect <= 2.2):
+        if not (0.65 <= aspect <= 1.65):
             continue
         fill = cv2.contourArea(c) / max(1, area)
-        if fill < 0.72:
+        if fill < 0.78:
             continue
-        # Ensure interior has photo/video detail (not a flat white pill button).
         roi = gray[y:y + ch, x:x + cw]
-        if roi.std() < 16 or (roi > 235).mean() > 0.75:
+        # Must look like a photo/video card (not a flat white button or text line).
+        if roi.std() < 18 or (roi > 235).mean() > 0.65 or (roi < 20).mean() > 0.45:
             continue
-        # Estimate rounded corner radius from border area ratio.
         radius = int(max(0, min(cw, ch) * 0.08)) if fill < 0.96 else 0
         slots.append({"x": int(x), "y": int(y), "w": int(cw), "h": int(ch), "radius": radius, "quad": None})
-    # Sort left-to-right, top-to-bottom.
+    # Keep only card groups that share similar size when multiple cards are present (filters stray text/icons).
+    if len(slots) >= 2:
+        med_h = float(np.median([s["h"] for s in slots]))
+        med_y = float(np.median([s["y"] for s in slots]))
+        aligned = [s for s in slots if abs(s["h"] - med_h) <= med_h * 0.35 and abs(s["y"] - med_y) <= h * 0.15]
+        if len(aligned) >= 2:
+            slots = aligned
     slots.sort(key=lambda s: (s["y"] // max(1, h // 10), s["x"]))
     return slots
 
@@ -92,9 +150,10 @@ def _detect_framed_slot(frame):
     hsv = cv2.cvtColor(frame, cv2.COLOR_BGR2HSV)
 
     # Case A: Dark camera viewfinder / black bezel housing a large bright rectangular window.
-    if float((edge_band < 35).mean()) > 0.65 and float((gray < 35).mean()) > 0.18:
-        mask = (gray > 42).astype(np.uint8) * 255
+    if float((edge_band < 40).mean()) > 0.55 and float((gray < 40).mean()) > 0.16:
+        mask = (gray > 45).astype(np.uint8) * 255
         mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, np.ones((11, 11), np.uint8))
+        mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, np.ones((7, 7), np.uint8))
         contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
         if contours:
             c = max(contours, key=cv2.contourArea)
@@ -103,18 +162,14 @@ def _detect_framed_slot(frame):
             if (w * h * 0.18) <= area <= (w * h * 0.85):
                 fill = cv2.contourArea(c) / max(1, area)
                 roi = gray[y:y + ch, x:x + cw]
-                if fill > 0.80 and roi.std() > 22:
-                    # Try perspective quad for slightly tilted frames.
+                if fill > 0.72 and roi.std() > 20:
                     peri = cv2.arcLength(c, True)
                     approx = cv2.approxPolyDP(c, 0.025 * peri, True)
-                    quad = _order_quad(approx.reshape(4, 2)) if len(approx) == 4 else None
-                    if quad is not None:
-                        # Shrink 2px inside border to avoid dark fringe.
-                        quad = _shrink_quad(quad, 2.0)
+                    quad = _shrink_quad(_order_quad(approx.reshape(4, 2)), 2.5) if len(approx) == 4 else None
                     return [{"x": int(x), "y": int(y), "w": int(cw), "h": int(ch), "radius": 0, "quad": quad}]
 
     # Case B: White/cream polaroid border enclosing a colorful photo/video inside.
-    white_border = (hsv[..., 1] < 45) & (hsv[..., 2] > 210)
+    white_border = (hsv[..., 1] < 45) & (hsv[..., 2] > 205)
     white_mask = white_border.astype(np.uint8) * 255
     white_mask = cv2.morphologyEx(white_mask, cv2.MORPH_CLOSE, np.ones((9, 9), np.uint8))
     contours, _ = cv2.findContours(white_mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
@@ -123,7 +178,6 @@ def _detect_framed_slot(frame):
         if not ((w * h * 0.25) <= area <= (w * h * 0.90)):
             continue
         x, y, cw, ch = cv2.boundingRect(c)
-        # Look for the biggest non-white hole strictly inside this polaroid frame.
         inner = 255 - white_mask[y:y + ch, x:x + cw]
         inner = cv2.morphologyEx(inner, cv2.MORPH_OPEN, np.ones((5, 5), np.uint8))
         holes, _ = cv2.findContours(inner, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
@@ -136,7 +190,6 @@ def _detect_framed_slot(frame):
 
 
 def _order_quad(pts):
-    """Order 4 polygon points as top-left, top-right, bottom-right, bottom-left."""
     pts = np.asarray(pts, dtype=np.float32)
     s = pts.sum(axis=1)
     diff = np.diff(pts, axis=1).ravel()
@@ -160,8 +213,27 @@ def _shrink_quad(quad, px):
     return [[round(float(x), 1), round(float(y), 1)] for x, y in out]
 
 
+def _slots_consistent(slot_sets):
+    """Verify detected slots persist consistently across multiple frames of a shot (prevents stray mid-frame boxes)."""
+    non_empty = [s for s in slot_sets if s]
+    if len(non_empty) < max(2, len(slot_sets) - 1):
+        return []
+    # Require same slot count and similar position/size across agreed frames.
+    counts = [len(s) for s in non_empty]
+    target_n = max(set(counts), key=counts.count)
+    matching = [s for s in non_empty if len(s) == target_n]
+    if len(matching) < 2:
+        return []
+    ref = matching[0]
+    for other in matching[1:]:
+        for a, b in zip(ref, other):
+            if abs(a["x"] - b["x"]) > max(25, a["w"] * 0.20) or abs(a["y"] - b["y"]) > max(25, a["h"] * 0.20):
+                return []
+    return ref
+
+
 def classify_shots(video_path, shots, overrides=None):
-    """Classify each clean shot into KEEP_ORIGINAL, SLOT_REPLACE, or BG_REPLACE."""
+    """Classify each clean shot into KEEP_ORIGINAL, SLOT_REPLACE, or BG_REPLACE using multi-frame verification."""
     overrides = overrides or {}
     cap = cv2.VideoCapture(str(video_path))
     if not cap.isOpened():
@@ -169,28 +241,25 @@ def classify_shots(video_path, shots, overrides=None):
     results = []
     try:
         for i, (a, b) in enumerate(shots, 1):
-            mid = (a + b) // 2
-            frame = read_frame_at(cap, mid)
-            if frame is None:
+            sample_idxs = [a + int((b - a) * p) for p in (0.25, 0.50, 0.75)]
+            frames = [read_frame_at(cap, idx) for idx in sample_idxs]
+            frames = [f for f in frames if f is not None]
+            if not frames:
                 results.append({"scene": i, "start_frame": a, "end_frame": b, "mode": "BG_REPLACE", "auto_mode": "BG_REPLACE", "slots": []})
                 continue
-            gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
-            h, w = gray.shape
-            # Sample 3 frames to judge whether it's a static graphic/logo intro.
-            f_start = read_frame_at(cap, a + min(2, max(0, (b - a) // 4)))
-            f_end = read_frame_at(cap, max(a, b - 1 - min(2, max(0, (b - a) // 4))))
 
-            dark_ui = _detect_dark_ui_slots(frame)
-            framed = [] if dark_ui else _detect_framed_slot(frame)
-            slots = dark_ui or framed
+            dark_sets = [_detect_dark_ui_slots(f) for f in frames]
+            framed_sets = [_detect_framed_slot(f) for f in frames]
+            slots = _slots_consistent(dark_sets) or _slots_consistent(framed_sets)
 
-            # Pure logo/title screen on uniform black/dark/white background (e.g., Netflix 'N' intro).
+            # Evaluate static graphic/logo intro on middle frame.
+            mid_f = frames[len(frames) // 2]
+            gray = cv2.cvtColor(mid_f, cv2.COLOR_BGR2GRAY)
             uniform_dark = float((gray < 24).mean()) > 0.72
             uniform_light = float((gray > 235).mean()) > 0.72
-            low_texture = float((cv2.Laplacian(gray, cv2.CV_64F).var())) < 180
+            low_texture = float(cv2.Laplacian(gray, cv2.CV_64F).var()) < 180
             is_static_graphic = (uniform_dark or uniform_light) and not slots
-            # Also treat shots with very dark flat background & tiny text/logo as KEEP_ORIGINAL.
-            if not is_static_graphic and uniform_dark and len(slots) == 0 and low_texture:
+            if not is_static_graphic and uniform_dark and low_texture:
                 is_static_graphic = True
 
             if is_static_graphic:
@@ -203,15 +272,11 @@ def classify_shots(video_path, shots, overrides=None):
             chosen = overrides.get(str(i)) or overrides.get(i) or "AUTO"
             mode = chosen if chosen in MODES else auto_mode
 
-            # Simple LAB color target for natural grading on BG_REPLACE shots.
-            lab = cv2.cvtColor(frame, cv2.COLOR_BGR2LAB).astype(np.float32)
+            lab = cv2.cvtColor(mid_f, cv2.COLOR_BGR2LAB).astype(np.float32)
             color_stats = {
                 "mean": [round(float(lab[..., c].mean()), 2) for c in range(3)],
                 "std": [round(float(lab[..., c].std()), 2) for c in range(3)],
             }
-            # Detect hero/scrim dark gradient (e.g., dark left half or bottom edge for readable white UI).
-            mean_l = float(gray.mean())
-            is_moody = mean_l < 95 and f_start is not None and f_end is not None
             results.append({
                 "scene": i,
                 "start_frame": a,
@@ -220,7 +285,7 @@ def classify_shots(video_path, shots, overrides=None):
                 "mode": mode,
                 "slots": slots if mode == "SLOT_REPLACE" else [],
                 "color_stats": color_stats,
-                "moody": is_moody,
+                "moody": float(gray.mean()) < 95,
             })
     finally:
         cap.release()
@@ -234,7 +299,6 @@ def _remove_tiny_specks(mask_u8, min_area=12):
     for i in range(1, num):
         if stats[i, cv2.CC_STAT_AREA] >= min_area:
             big[labels == i] = 255
-    # Keep smaller pieces (like the dot on 'i' or quotes) only when close to a real UI component.
     near_big = cv2.dilate(big, np.ones((25, 25), np.uint8)) > 0
     keep = np.zeros(mask_u8.shape, dtype=np.uint8)
     for i in range(1, num):
@@ -263,19 +327,17 @@ def extract_persistent_overlay(video_path, bg_shots, out_png):
         shot_meds = []
         for s in picked:
             a, b = s["start_frame"], s["end_frame"]
-            mid = a + (b - a) // 2
-            f = read_frame_at(cap, mid)
+            f = read_frame_at(cap, a + (b - a) // 2)
             if f is not None:
                 shot_meds.append(f.astype(np.float32))
         if len(shot_meds) < 3:
             return None
 
-        stack = np.stack(shot_meds, axis=0)  # (N, H, W, 3)
+        stack = np.stack(shot_meds, axis=0)
         h, w = stack.shape[1:3]
         med = np.median(stack, axis=0)
         p25 = np.percentile(stack, 25, axis=0)
         p75 = np.percentile(stack, 75, axis=0)
-        # IQR automatically ignores outlier shots (e.g., flashes or intro shots without the HUD).
         spread = (p75 - p25).max(axis=-1)
 
         med_u8 = np.clip(med, 0, 255).astype(np.uint8)
@@ -291,15 +353,13 @@ def extract_persistent_overlay(video_path, bg_shots, out_png):
         hud_band[: int(h * 0.24), :] = True
         hud_band[int(h * 0.78) :, :] = True
 
-        # Keep pixels that are temporally stable AND look like crisp UI graphics/text/accent bars.
-        raw_mask = (spread < 50) & (near_edge & hud_band | (bright_ui & hud_band) | (accent & hud_band))
+        raw_mask = (spread < 50) & ((near_edge & hud_band) | (bright_ui & hud_band) | (accent & hud_band))
         raw_u8 = _remove_tiny_specks((raw_mask.astype(np.uint8)) * 255, min_area=14)
 
         coverage = float((raw_u8 > 0).mean())
         if coverage < 0.0005 or coverage > 0.35:
             return None
 
-        # Soft anti-aliased edge feather so original text/icons composite cleanly without jagged edges.
         alpha = cv2.GaussianBlur(raw_u8.astype(np.float32), (3, 3), 0.65)
         alpha = np.clip(alpha * 1.15, 0, 255).astype(np.uint8)
         rgba = np.dstack([med_u8, alpha])
@@ -310,7 +370,7 @@ def extract_persistent_overlay(video_path, bg_shots, out_png):
 
 
 def shot_has_overlay(video_path, start_frame, end_frame, overlay_rgba):
-    """Return True when the persistent overlay is actually visible on this shot (prevents stamping HUD onto non-HUD intros)."""
+    """Return True when the persistent overlay is actually visible on this shot."""
     if overlay_rgba is None:
         return False
     mask = overlay_rgba[..., 3] > 140
@@ -330,7 +390,7 @@ def shot_has_overlay(video_path, start_frame, end_frame, overlay_rgba):
 
 
 def find_progress_bar_rows(video_path, bg_shots):
-    """Detect a thin animated horizontal progress-bar row (e.g. red growing bar) inside bottom HUD so it animates per frame."""
+    """Detect a thin animated horizontal progress-bar row inside bottom HUD so it animates per frame."""
     if len(bg_shots) < 3:
         return None
     cap = cv2.VideoCapture(str(video_path))
@@ -385,14 +445,46 @@ def build_rounded_mask(w, h, radius):
     return mask
 
 
-def cover_crop(frame, target_w, target_h):
-    """Scale and center-crop frame to exactly (target_w, target_h) preserving aspect ratio."""
+@lru_cache(maxsize=1)
+def _face_cascade():
+    xml = Path(cv2.data.haarcascades) / "haarcascade_frontalface_default.xml"
+    if not xml.is_file():
+        return None
+    cas = cv2.CascadeClassifier(str(xml))
+    return cas if not cas.empty() else None
+
+
+def _smart_anchor(frame):
+    """Return normalized (ax, ay) focal point using face detection, with gentle upper-third bias."""
+    cas = _face_cascade()
+    if cas is None:
+        return 0.5, 0.36
+    h, w = frame.shape[:2]
+    scale = min(1.0, 320.0 / max(1, max(w, h)))
+    small = cv2.resize(frame, (max(1, int(w * scale)), max(1, int(h * scale))))
+    gray = cv2.cvtColor(small, cv2.COLOR_BGR2GRAY)
+    faces = cas.detectMultiScale(gray, scaleFactor=1.15, minNeighbors=4, minSize=(18, 18))
+    if len(faces) == 0:
+        return 0.5, 0.36
+    xs = [(x + fw / 2) / small.shape[1] for x, y, fw, fh in faces]
+    ys = [(y + fh * 0.45) / small.shape[0] for x, y, fw, fh in faces]
+    return float(np.clip(np.mean(xs), 0.15, 0.85)), float(np.clip(np.mean(ys), 0.15, 0.85))
+
+
+def cover_crop(frame, target_w, target_h, smart=True):
+    """Scale and face-aware crop frame to exactly (target_w, target_h) preserving aspect ratio."""
     sh, sw = frame.shape[:2]
     scale = max(target_w / max(1, sw), target_h / max(1, sh))
     nw, nh = max(target_w, int(round(sw * scale))), max(target_h, int(round(sh * scale)))
     resized = cv2.resize(frame, (nw, nh), interpolation=cv2.INTER_AREA if scale < 1 else cv2.INTER_LINEAR)
-    x0 = (nw - target_w) // 2
-    y0 = (nh - target_h) // 2
+    if nw == target_w and nh == target_h:
+        return resized
+    if smart and (nh > target_h * 1.08 or nw > target_w * 1.08):
+        ax, ay = _smart_anchor(frame)
+    else:
+        ax, ay = 0.5, 0.5
+    x0 = int(round(max(0, min(nw - target_w, ax * nw - target_w / 2))))
+    y0 = int(round(max(0, min(nh - target_h, ay * nh - target_h / 2))))
     return resized[y0:y0 + target_h, x0:x0 + target_w]
 
 
@@ -406,9 +498,8 @@ def composite_into_slots(orig_frame, slot_frames, slots):
         quad = slot.get("quad")
         if quad and len(quad) == 4:
             dst_pts = np.asarray(quad, dtype=np.float32)
-            # Crop src to slot's bounding aspect ratio first.
             sw, sh = max(2, slot["w"]), max(2, slot["h"])
-            cropped = cover_crop(src, sw, sh)
+            cropped = cover_crop(src, sw, sh, smart=True)
             src_pts = np.array([[0, 0], [sw, 0], [sw, sh], [0, sh]], dtype=np.float32)
             matrix = cv2.getPerspectiveTransform(src_pts, dst_pts)
             warped = cv2.warpPerspective(cropped, matrix, (w, h))
@@ -421,7 +512,7 @@ def composite_into_slots(orig_frame, slot_frames, slots):
             x1, y1 = min(w, x + sw), min(h, y + sh)
             if x1 <= x or y1 <= y:
                 continue
-            cropped = cover_crop(src, x1 - x, y1 - y)
+            cropped = cover_crop(src, x1 - x, y1 - y, smart=True)
             radius = int(slot.get("radius") or 0)
             if radius > 0:
                 rmask = build_rounded_mask(x1 - x, y1 - y, radius)
@@ -460,7 +551,6 @@ def pick_best_window(video_path, duration_s, target_dur_s, avoid_starts=()):
         return 0.0
     try:
         fps = cap.get(cv2.CAP_PROP_FPS) or 30.0
-        # Test up to 8 evenly distributed start positions across the video.
         n_samples = min(8, max(3, int(duration_s // 1.5)))
         lo = min(max_start, duration_s * 0.05)
         hi = max(lo, min(max_start, duration_s * 0.90))
@@ -468,7 +558,6 @@ def pick_best_window(video_path, duration_s, target_dur_s, avoid_starts=()):
 
         best_start, best_score = 0.0, -1e9
         for st in candidates:
-            # Check midpoint frame for sharpness, exposure, and contrast.
             mid_t = float(st) + target_dur_s * 0.5
             cap.set(cv2.CAP_PROP_POS_FRAMES, int(mid_t * fps))
             ok, f = cap.read()
@@ -479,10 +568,8 @@ def pick_best_window(video_path, duration_s, target_dur_s, avoid_starts=()):
             sharp = float(cv2.Laplacian(gray, cv2.CV_64F).var())
             luma = float(gray.mean())
             contrast = float(gray.std())
-            # Prefer well-exposed, sharp, textured frames.
             exposure_penalty = abs(luma - 125.0) * 1.2
             score = min(sharp, 1200.0) * 0.4 + contrast * 2.5 - exposure_penalty
-            # Penalize very close reuse if the same clip was already used elsewhere.
             for prev in avoid_starts:
                 if abs(float(st) - float(prev)) < max(1.0, target_dur_s * 0.8):
                     score -= 350.0
@@ -510,12 +597,13 @@ def load_shot_overrides(folder):
 
 
 def export_shot_previews(folder):
-    """Build clean shot list with base-level preview thumbnails for the Shot Review UI strip."""
+    """Build clean shot list (with sub-cut splitting) and preview thumbnails for the Shot Review UI strip."""
     folder = Path(folder)
     report = json.loads((folder / "report.json").read_text("utf-8"))
     orig = folder / "media/original-reel.mp4"
     fps = Fraction(report["reel"]["fps"])
     shots = clean_shots(report.get("shots") or [[0, report["reel"]["frames"]]], report["reel"]["frames"], fps)
+    shots = split_long_shots(orig, shots, fps)
     overrides = load_shot_overrides(folder)
     classified = classify_shots(orig, shots, overrides)
 
