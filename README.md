@@ -126,6 +126,14 @@ Keep the template folder where it is while you edit. Premiere reads the video an
 
 If a font is missing, the app names it and uses a similar one. Install the font and press **Check again**. Only the Premiere file is updated, so it takes a moment.
 
+## 5. Open it in CapCut Desktop
+
+1. Close **CapCut Desktop** if it is open (CapCut overwrites its project index on exit).
+2. Click the **CapCut** logo under the video (or on any item in **Templates history**).
+3. Reel Recreate creates a CapCut draft with all cuts, editable text clips, fade overlays and original audio, registers it at the top of your CapCut projects list, and opens CapCut.
+
+If CapCut Desktop is not installed on this computer, the draft files (`draft_content.json` and `draft_meta_info.json`) are saved inside the template's `capcut` folder.
+
 ## Commands
 
 | Command | What it does |
@@ -145,7 +153,7 @@ Update: run the install command again. Remove: `uv tool uninstall reel-recreate`
 ## Not included yet
 
 - Flashes, glow, transitions and text animation. Cuts, text, timing, sound and fades from or to black are included.
-- After Effects, DaVinci Resolve and CapCut. Their logos are shown, but only Premiere Pro works now.
+- After Effects and DaVinci Resolve. Their logos are shown, but only Premiere Pro and CapCut Desktop work now.
 
 Very stylised text, or text that looks like its background, may need a small fix by hand. A stronger AI model reads text better.
 

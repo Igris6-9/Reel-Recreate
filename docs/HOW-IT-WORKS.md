@@ -94,6 +94,7 @@ reel_recreate/
   build.py                  makes the media and the template
   premiere_xml.py           writes the timeline and the text
   connect.py                sends a template to Premiere
+  capcut.py                 exports and registers a CapCut Desktop draft
   library.py                optional list of your own templates
   cli.py                    the terminal commands
   static/                   the page: HTML, CSS and JavaScript, no framework

@@ -20,7 +20,7 @@ from urllib.parse import unquote, urlsplit
 
 import keyring
 
-from . import ai, connect, library
+from . import ai, capcut, connect, library
 from .jobs import XML, Jobs, cover
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -208,6 +208,11 @@ def handler(jobs, settings, token, port):
                 folder = jobs.folder(d.get("name") or "")
                 names = re.findall(r"<name>([^<]+ - MAIN[^<]*|COMPARE[^<]*)</name>", (folder / XML).read_text("utf-8"))
                 return self.json({"message": connect.send(folder / XML, folder.name, sorted((html.unescape(n) for n in names), key=lambda n: n.startswith("COMPARE")))})
+            elif path == "/api/capcut":
+                if library.find(root, d.get("name")):
+                    raise ValueError("CapCut import is available for recreated reels.")
+                folder = jobs.folder(d.get("name") or "")
+                return self.json({"message": capcut.send(folder, folder.name)})
             elif path == "/api/settings":
                 settings.save(d.get("provider") or "", d.get("model") or "", d.get("key"), d.get("url"))
             elif path == "/api/forget":

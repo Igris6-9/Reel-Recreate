@@ -116,8 +116,9 @@ function say(text, bad) {
   say.timer = setTimeout(() => { $('toast').hidden = true; }, bad ? 12000 : 6000);
 }
 
-/* The four editor logos. Only Premiere Pro is connected for now. */
+/* The four editor logos. Premiere Pro and CapCut are connected. */
 function apps(name) {
+  const routes = {premiere: ['/api/premiere', 'Opening in Premiere Pro…'], capcut: ['/api/capcut', 'Sending to CapCut…']};
   return [['premiere', 'Premiere Pro'], ['aftereffects', 'After Effects'], ['resolve', 'DaVinci Resolve'], ['capcut', 'CapCut']].map(([id, title]) => {
     const button = el('button'), logo = el('img');
     button.type = 'button';
@@ -126,11 +127,12 @@ function apps(name) {
     logo.src = 'apps/' + id + '.png';
     logo.alt = '';
     button.append(logo);
-    button.onclick = id !== 'premiere' ? () => say(title + ' is coming soon.') : async () => {
+    button.onclick = !routes[id] ? () => say(title + ' is coming soon.') : async () => {
+      const [endpoint, status] = routes[id];
       button.disabled = true;
-      say('Opening in Premiere Pro…');
+      say(status);
       try {
-        say((await call('/api/premiere', {name})).message);
+        say((await call(endpoint, {name})).message);
       } catch (e) {
         say(e.message, true);
       }
