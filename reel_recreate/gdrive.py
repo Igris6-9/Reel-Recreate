@@ -172,7 +172,11 @@ def download_folder(folder_id, out_dir):
     tmp_dir = Path(tempfile.mkdtemp(prefix="gdrive_import_"))
     saved, skipped = [], []
     try:
-        result = gdown.download_folder(url=url, output=str(tmp_dir), quiet=True, remaining_ok=True)
+        import inspect
+        kwargs = {"url": url, "output": str(tmp_dir), "quiet": True}
+        if "remaining_ok" in inspect.signature(gdown.download_folder).parameters:
+            kwargs["remaining_ok"] = True
+        result = gdown.download_folder(**kwargs)
         if not result:
             raise DriveError("No files could be downloaded. Make sure the Drive folder is set to 'Anyone with the link can view'.")
         for raw_path in result:

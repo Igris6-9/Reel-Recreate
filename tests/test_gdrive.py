@@ -66,7 +66,7 @@ class GDriveTest(unittest.TestCase):
             (fake_src / "pic.png").write_bytes(b"png")
             (fake_src / "readme.txt").write_bytes(b"txt")
 
-            def fake_dl(url, output, quiet=True, remaining_ok=True):
+            def fake_dl(url, output, quiet=True):
                 return [str(fake_src / "clip.mp4"), str(fake_src / "pic.png"), str(fake_src / "readme.txt")]
 
             fake_gdown = types.SimpleNamespace(download_folder=fake_dl)
