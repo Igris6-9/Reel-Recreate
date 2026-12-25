@@ -112,12 +112,29 @@ dialog a{color:var(--accent2);margin-left:6px}
 .head.tight{margin-bottom:12px}
 .count-pill{margin-left:auto;padding:3px 10px;border-radius:999px;background:var(--panel2);border:1px solid var(--line);font-size:12px;color:#c9cfd6;font-variant-numeric:tabular-nums}
 .material-drop{margin-top:0;padding:18px 14px}
-.drive-row{display:flex;gap:8px;margin-top:10px}
-.drive-row input{height:36px;font-size:13px}
-.drive-row button{min-height:36px;padding:0 12px;font-size:13px}
+.drive-box{margin-top:12px;padding:12px;background:var(--panel2);border:1px solid var(--line);border-radius:8px}
+.drive-head{display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:8px;flex-wrap:wrap}
+.drive-title{font-size:12px;font-weight:600;color:#dce1e7}
+button.mini{min-height:28px;padding:0 10px;font-size:12px}
+.drive-list{display:grid;gap:6px}
+.drive-row{display:flex;gap:6px}
+.drive-row input{height:34px;font-size:13px}
+.drive-del{min-height:34px;width:34px;padding:0;flex:none;font-size:16px}
+.drive-actions{margin-top:8px}
+.drive-actions button:first-child{flex:1}
+.drive-msg{margin-top:6px;font-size:12px;color:#c9cfd6;overflow-wrap:anywhere}
 .drive-note{margin-top:6px;font-size:12px;color:var(--muted)}
 .drive-note.ok{color:var(--good)}
 .drive-note.bad{color:#ffb08a}
+.shot-review{margin-top:12px;padding:10px 12px;background:var(--panel2);border:1px solid var(--line);border-radius:8px;color:var(--text)}
+.shot-review summary{font-size:13px;font-weight:600}
+.shot-hint{margin:8px 0;font-size:12px;color:var(--muted)}
+.shot-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(150px,1fr));gap:8px;max-height:260px;overflow-y:auto;padding-right:2px}
+.shot-card{display:grid;gap:5px;padding:6px;background:var(--panel);border:1px solid var(--line);border-radius:7px}
+.shot-card img{width:100%;height:72px;object-fit:cover;border-radius:4px;background:#0b0c0e}
+.shot-info{display:grid;gap:1px;font-size:11px}
+.shot-info small{color:var(--muted);font-weight:400}
+.shot-card select{height:28px;font-size:11px;padding:0 6px}
 .material-toolbar{display:flex;align-items:center;justify-content:space-between;gap:10px;margin-top:12px;flex-wrap:wrap}
 .tpl-pick{display:flex;align-items:center;gap:8px;font-size:12px;color:var(--muted);flex:1 1 180px;min-width:0}
 .tpl-pick select{height:32px;font-size:13px}

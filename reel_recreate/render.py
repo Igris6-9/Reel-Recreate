@@ -1,4 +1,4 @@
-"""Auto-Edit / Render Reel: lightweight thumbnails, batched AI scene matching, and fast local FFmpeg rendering."""
+"""Auto-Edit / Render Reel: universal overlay-preserving compositor, best-moment trimming, batched AI matching, and fast local FFmpeg rendering."""
 from __future__ import annotations
 
 import json
@@ -11,9 +11,11 @@ import traceback
 from fractions import Fraction
 from pathlib import Path
 
+import cv2
+import numpy as np
 from PIL import Image, ImageDraw, ImageFont, ImageOps
 
-from . import ai, fonts, media
+from . import ai, fonts, media, overlay
 
 PHOTO_EXTS = {".jpg", ".jpeg", ".png", ".webp", ".bmp"}
 VIDEO_EXTS = {".mp4", ".mov", ".m4v", ".webm", ".mkv", ".avi"}
@@ -161,14 +163,15 @@ def _video_thumb(path, at_seconds, max_side=THUMB_MAX):
 
 
 def extract_thumbnails(path, info, count=2):
-    """Extract 1-2 lightweight JPEG thumbnails for AI matching (never raw videos)."""
+    """Extract 1-2 lightweight JPEG thumbnails from the best moments for AI matching."""
     if info["kind"] == "photo":
         return [_photo_thumb(path)]
     dur = info.get("duration") or 0.0
-    points = [dur * 0.25, dur * 0.7] if count >= 2 and dur >= 1.5 else [dur * 0.35]
+    best = overlay.pick_best_window(path, dur, min(2.0, max(0.5, dur * 0.4))) if dur >= 1.5 else 0.0
+    points = [best + 0.3, min(dur * 0.85, best + dur * 0.35)] if count >= 2 and dur >= 2.5 else [best + dur * 0.15]
     thumbs = []
     for t in points:
-        raw = _video_thumb(path, t)
+        raw = _video_thumb(path, max(0.0, min(dur - 0.1, t)))
         if raw:
             thumbs.append(raw)
     if not thumbs:
@@ -179,20 +182,27 @@ def extract_thumbnails(path, info, count=2):
 
 
 def _build_scenes(plan, report, folder):
+    """Build clean, classified scenes (removing fake 2-frame cuts & detecting slots/static intros)."""
     fps = Fraction(report["reel"]["fps"])
-    shots = report.get("shots") or [[0, report["reel"]["frames"]]]
+    frames = report["reel"]["frames"]
+    raw_shots = report.get("shots") or [[0, frames]]
+    cleaned = overlay.clean_shots(raw_shots, frames, fps)
+    ref_video = Path(folder) / "media/original-reel.mp4"
+    overrides = overlay.load_shot_overrides(folder)
+    classified = overlay.classify_shots(ref_video, cleaned, overrides) if ref_video.is_file() else [
+        {"scene": i, "start_frame": a, "end_frame": b, "auto_mode": "BG_REPLACE", "mode": "BG_REPLACE", "slots": [], "color_stats": None, "moody": False}
+        for i, (a, b) in enumerate(cleaned, 1)
+    ]
     text_rows = report.get("text") or []
     scenes = []
-    ref_video = Path(folder) / "media/original-reel.mp4"
-    for i, (a, b) in enumerate(shots, 1):
+    for c in classified:
+        a, b = c["start_frame"], c["end_frame"]
         start_s = a / float(fps)
         end_s = b / float(fps)
         overlapping = [t["text"] for t in text_rows if t["start"] < b and t["end"] > a]
         ref_thumb = _video_thumb(ref_video, (start_s + end_s) / 2, max_side=320) if ref_video.is_file() else None
         scenes.append({
-            "scene": i,
-            "start_frame": a,
-            "end_frame": b,
+            **c,
             "start_s": round(start_s, 3),
             "end_s": round(end_s, 3),
             "duration_s": round(max(0.05, end_s - start_s), 3),
@@ -204,7 +214,6 @@ def _build_scenes(plan, report, folder):
 
 def _fallback_match(scenes, clips, note):
     """Smart deterministic fallback when AI matching is unavailable or incomplete."""
-    # Prefer videos for longer scenes and photos for shorter ones; cycle cleanly if fewer clips than scenes.
     videos = [c for c in clips if c["kind"] == "video"]
     photos = [c for c in clips if c["kind"] == "photo"]
     used = set()
@@ -230,7 +239,6 @@ def match_scenes(scenes, clips, model_factory, log=lambda msg: None):
         log(f"AI unavailable ({e}); using smart auto-matching.")
         return _fallback_match(scenes, clips, "Auto-matched locally (no AI key configured)")
 
-    # Step 1: Describe clips in small batches (never send raw videos or huge payloads).
     summaries = {}
     batches = [clips[i:i + BATCH_SIZE] for i in range(0, len(clips), BATCH_SIZE)]
     for b_idx, batch in enumerate(batches, 1):
@@ -266,7 +274,6 @@ def match_scenes(scenes, clips, model_factory, log=lambda msg: None):
             log(f"AI batch {b_idx} skipped ({e}); continuing with remaining info.")
             time.sleep(1.0)
 
-    # Step 2: Match all scenes to the compact clip catalog (+ up to 8 sample scene reference frames).
     clip_lines = []
     for c in clips:
         info = summaries.get(c["index"], {})
@@ -275,17 +282,21 @@ def match_scenes(scenes, clips, model_factory, log=lambda msg: None):
         mood = f" | mood: {info['mood']}" if info.get("mood") else ""
         clip_lines.append(f"Clip {c['index']}: [{dur_txt}] {desc}{mood}")
 
-    scene_lines = []
-    ref_images = []
-    for s in scenes:
+    replaceable = [s for s in scenes if s.get("mode", "BG_REPLACE") != "KEEP_ORIGINAL"]
+    scene_lines, ref_images = [], []
+    for s in replaceable:
         ref_note = ""
         if s.get("ref_thumb") and len(ref_images) < 8:
             ref_images.append(s["ref_thumb"])
             ref_note = f" (ref image {len(ref_images)})"
-        txt = f' | text: "{", ".join(s["texts"])}"' if s["texts"] else ""
-        scene_lines.append(f"Scene {s['scene']}: {s['start_s']:.2f}s–{s['end_s']:.2f}s ({s['duration_s']:.2f}s){ref_note}{txt}")
+        txt = f' | text: "{", ".join(s["texts"][:3])}"' if s["texts"] else ""
+        mode_tag = f" [{s.get('mode', 'BG_REPLACE')}]"
+        scene_lines.append(f"Scene {s['scene']}{mode_tag}: {s['start_s']:.2f}s–{s['end_s']:.2f}s ({s['duration_s']:.2f}s){ref_note}{txt}")
 
-    log(f"Matching {len(scenes)} scenes to {len(clips)} user clips...")
+    if not replaceable:
+        return _fallback_match(scenes, clips, "Original graphic kept")
+
+    log(f"Matching {len(replaceable)} editable scenes to {len(clips)} user clips...")
     prompt = (
         "Match each scene from the reference reel to the single best user clip.\n"
         "Prefer unused clips when possible; if there are fewer clips than scenes, reuse the best-fitting clips smartly.\n"
@@ -305,7 +316,6 @@ def match_scenes(scenes, clips, model_factory, log=lambda msg: None):
         log(f"AI matching failed ({e}); using smart auto-matching.")
         return _fallback_match(scenes, clips, f"Auto-matched locally ({e})")
 
-    # Fill any scene the model missed cleanly.
     fallback = {m["scene"]: m for m in _fallback_match(scenes, clips, "Auto-filled locally")}
     return [by_scene.get(s["scene"], fallback[s["scene"]]) for s in scenes]
 
@@ -315,66 +325,67 @@ def _concat_line(path):
     return f"file '{escaped}'\n"
 
 
-def _prepare_photo_file(src, dst):
-    """Save an EXIF-oriented RGB copy so phone photos never render sideways."""
-    with Image.open(src) as im:
-        ImageOps.exif_transpose(im).convert("RGB").save(dst, format="PNG")
-    return dst
-
-
-def _render_segment(clip, duration_s, size, fps_str, out_path, tmp_dir, idx):
-    w, h = size
-    vf = f"scale={w}:{h}:force_original_aspect_ratio=increase,crop={w}:{h},setsar=1,fps={fps_str},format=yuv420p"
+def _open_clip_reader(clip, start_s=0.0):
+    """Return a fast frame reader function get_frame(i, total_n, fps) for either photo or video."""
     src = Path(clip["path"])
-    cmd = [media.tool("ffmpeg"), "-y", "-v", "error", "-nostdin"]
-
     if clip["kind"] == "photo":
-        fixed = _prepare_photo_file(src, tmp_dir / f"photo_{idx:03d}.png")
-        cmd += ["-loop", "1", "-t", f"{duration_s:.6f}", "-i", str(fixed), "-vf", vf]
-    else:
-        clip_dur = float(clip.get("duration") or 0.0)
-        if clip_dur > 0 and clip_dur < duration_s:
-            ratio = duration_s / clip_dur
-            if ratio <= 1.5:
-                cmd += ["-i", str(src), "-t", f"{duration_s:.6f}", "-vf", f"setpts={ratio:.5f}*PTS,{vf}"]
-            else:
-                cmd += ["-stream_loop", "-1", "-i", str(src), "-t", f"{duration_s:.6f}", "-vf", vf]
+        with Image.open(src) as im:
+            rgb = np.asarray(ImageOps.exif_transpose(im).convert("RGB"))
+            bgr = cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR)
+        return lambda i, n, fps: bgr, lambda: None
+
+    cap = cv2.VideoCapture(str(src))
+    v_fps = cap.get(cv2.CAP_PROP_FPS) or 30.0
+    v_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
+    start_f = max(0, int(round(float(start_s) * v_fps)))
+
+    def get(i, n, out_fps):
+        if v_frames <= 0:
+            ok, f = cap.read()
+            return f if ok else None
+        out_dur = n / max(1.0, float(out_fps))
+        avail_s = max(0.05, (v_frames - start_f) / max(1.0, v_fps))
+        if avail_s < out_dur and (out_dur / avail_s) <= 1.5:
+            # Smooth gentle slow-motion when clip is slightly shorter.
+            src_idx = start_f + min(v_frames - start_f - 1, int(i * (v_fps / out_fps) * (avail_s / out_dur)))
         else:
-            cmd += ["-i", str(src), "-t", f"{duration_s:.6f}", "-vf", vf]
+            src_idx = start_f + int(i * (v_fps / out_fps)) % max(1, v_frames - start_f)
+        cap.set(cv2.CAP_PROP_POS_FRAMES, src_idx)
+        ok, f = cap.read()
+        return f if ok else None
 
-    cmd += [
-        "-an", "-c:v", "libx264", "-preset", "veryfast", "-crf", "23",
-        "-pix_fmt", "yuv420p", "-g", "30", "-movflags", "+faststart", str(out_path),
-    ]
-    r = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", creationflags=NO_WINDOW)
-    if r.returncode:
-        raise RuntimeError(f"FFmpeg failed on {src.name}: {r.stderr.strip()[-250:]}")
+    return get, cap.release
 
 
-def _make_caption_png(row, size, out_path):
-    """Render one caption as a transparent PNG using Pillow (handles Unicode & special chars safely)."""
+def _render_raw_segment(frames_iter, fps_str, size, out_path):
+    """Write BGR numpy frames straight into FFmpeg using fast libx264 veryfast."""
     w, h = size
-    im = Image.new("RGBA", (w, h), (0, 0, 0, 0))
-    draw = ImageDraw.Draw(im)
-    font_name = row.get("font")
-    installed = fonts.installed()
-    if font_name not in installed:
-        font_name = fonts.choose(font_name or "", like="helvetica-bold")["used"]
-    path, index, _ = installed[font_name]
-    px_size = max(16, int(round(float(row.get("size") or 56))))
-    font = ImageFont.truetype(path, px_size, index=index)
-    color = (row.get("color") or "#FFFFFF").lstrip("#")
-    if len(color) != 6:
-        color = "FFFFFF"
-    rgb = tuple(int(color[i:i + 2], 16) for i in (0, 2, 4))
-    x = float(row.get("x") or w / 2)
-    y = float(row.get("y") or h / 2)
-    text = row["text"]
-    stroke = max(1, px_size // 20)
-    # Soft dark outline/shadow for readability over arbitrary user footage.
-    draw.text((x + 2, y + 2), text, font=font, fill=(0, 0, 0, 175), anchor="ls", stroke_width=stroke, stroke_fill=(0, 0, 0, 175))
-    draw.text((x, y), text, font=font, fill=(*rgb, 255), anchor="ls")
-    im.save(out_path, format="PNG")
+    p = subprocess.Popen(
+        [
+            media.tool("ffmpeg"), "-y", "-v", "error", "-nostdin",
+            "-f", "rawvideo", "-pix_fmt", "bgr24", "-s", f"{w}x{h}", "-r", fps_str, "-i", "-",
+            "-an", "-c:v", "libx264", "-preset", "veryfast", "-crf", "23",
+            "-pix_fmt", "yuv420p", "-g", "30", "-movflags", "+faststart", str(out_path),
+        ],
+        stdin=subprocess.PIPE, stderr=subprocess.PIPE, creationflags=NO_WINDOW,
+    )
+    try:
+        for f in frames_iter:
+            p.stdin.write(f.tobytes())
+        p.stdin.close()
+        err = p.stderr.read().decode("utf-8", "replace")
+        if p.wait():
+            raise RuntimeError(f"FFmpeg encode failed: {err.strip()[-250:]}")
+    except Exception:
+        p.kill()
+        p.wait()
+        raise
+
+
+def _blend_rgba(bgr, rgba):
+    """Alpha-composite an RGBA uint8 overlay over a BGR uint8 frame."""
+    alpha = (rgba[..., 3:4].astype(np.float32) / 255.0)
+    return (rgba[..., :3].astype(np.float32) * alpha + bgr.astype(np.float32) * (1.0 - alpha)).astype(np.uint8)
 
 
 def _find_audio(folder):
@@ -393,40 +404,209 @@ def _find_audio(folder):
     return None
 
 
+def _make_caption_png(row, size, out_path):
+    """Render one caption as a transparent PNG using Pillow (fallback only when no pixel-exact overlay exists)."""
+    w, h = size
+    im = Image.new("RGBA", (w, h), (0, 0, 0, 0))
+    draw = ImageDraw.Draw(im)
+    font_name = row.get("font")
+    installed = fonts.installed()
+    if font_name not in installed:
+        font_name = fonts.choose(font_name or "", like="helvetica-bold")["used"]
+    path, index, _ = installed[font_name]
+    px_size = max(16, int(round(float(row.get("size") or 56))))
+    font = ImageFont.truetype(path, px_size, index=index)
+    color = (row.get("color") or "#FFFFFF").lstrip("#")
+    if len(color) != 6:
+        color = "FFFFFF"
+    rgb = tuple(int(color[i:i + 2], 16) for i in (0, 2, 4))
+    x = float(row.get("x") or w / 2)
+    y = float(row.get("y") or h / 2)
+    text = row["text"]
+    stroke = max(1, px_size // 20)
+    draw.text((x + 2, y + 2), text, font=font, fill=(0, 0, 0, 175), anchor="ls", stroke_width=stroke, stroke_fill=(0, 0, 0, 175))
+    draw.text((x, y), text, font=font, fill=(*rgb, 255), anchor="ls")
+    im.save(out_path, format="PNG")
+
+
+def _render_segment(clip, duration_s, size, fps_str, out_path, tmp_dir, idx):
+    """Legacy fast single-clip FFmpeg helper kept for unit tests."""
+    w, h = size
+    start_s = float(clip.get("start_s") or 0.0)
+    vf = f"scale={w}:{h}:force_original_aspect_ratio=increase,crop={w}:{h},setsar=1,fps={fps_str},format=yuv420p"
+    src = Path(clip["path"])
+    cmd = [media.tool("ffmpeg"), "-y", "-v", "error", "-nostdin"]
+
+    if clip["kind"] == "photo":
+        fixed = tmp_dir / f"photo_{idx:03d}.png"
+        with Image.open(src) as im:
+            ImageOps.exif_transpose(im).convert("RGB").save(fixed, format="PNG")
+        cmd += ["-loop", "1", "-t", f"{duration_s:.6f}", "-i", str(fixed), "-vf", vf]
+    else:
+        clip_dur = float(clip.get("duration") or 0.0)
+        if start_s > 0 and clip_dur - start_s >= duration_s * 0.9:
+            cmd += ["-ss", f"{start_s:.3f}"]
+            clip_dur = clip_dur - start_s
+        if clip_dur > 0 and clip_dur < duration_s:
+            ratio = duration_s / clip_dur
+            if ratio <= 1.5:
+                cmd += ["-i", str(src), "-t", f"{duration_s:.6f}", "-vf", f"setpts={ratio:.5f}*PTS,{vf}"]
+            else:
+                cmd += ["-stream_loop", "-1", "-i", str(src), "-t", f"{duration_s:.6f}", "-vf", vf]
+        else:
+            cmd += ["-i", str(src), "-t", f"{duration_s:.6f}", "-vf", vf]
+
+    cmd += [
+        "-an", "-c:v", "libx264", "-preset", "veryfast", "-crf", "23",
+        "-pix_fmt", "yuv420p", "-g", "30", "-movflags", "+faststart", str(out_path),
+    ]
+    r = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", creationflags=NO_WINDOW)
+    if r.returncode:
+        raise RuntimeError(f"FFmpeg failed on {src.name}: {r.stderr.strip()[-250:]}")
+
+
 def render_final_reel(folder, match_plan, model_progress=lambda stage, share, msg: None):
-    """Assemble final_reel.mp4 with fast local FFmpeg (scale/crop, captions, original audio)."""
+    """Assemble final_reel.mp4 preserving original overlays, slots, static intros, color grade, and fades."""
     folder = Path(folder).resolve()
     plan = json.loads((folder / "plan.json").read_text("utf-8"))
     report = json.loads((folder / "report.json").read_text("utf-8"))
+    orig_video = folder / "media/original-reel.mp4"
     w, h = [int(v) // 2 * 2 for v in plan["output_size"]]
     fps_frac = Fraction(report["reel"]["fps"])
+    fps_f = float(fps_frac)
     fps_str = str(fps_frac)
-    total_dur = report["reel"]["frames"] / float(fps_frac)
+    total_dur = report["reel"]["frames"] / fps_f
 
     tmp_dir = folder / ".render_tmp"
     shutil.rmtree(tmp_dir, ignore_errors=True)
     tmp_dir.mkdir(parents=True, exist_ok=True)
     try:
         entries = match_plan["scenes"]
+        bg_entries = [e for e in entries if e.get("mode", "BG_REPLACE") == "BG_REPLACE" and "start_frame" in e]
+        has_frame_modes = any("mode" in e for e in entries) and orig_video.is_file()
+
+        # Extract pixel-exact persistent RGBA overlay across BG_REPLACE shots (exact original fonts/colors/icons/progress bar!).
+        persistent_rgba = None
+        scrim_rgba = None
+        bar_band = None
+        if has_frame_modes and len(bg_entries) >= 3:
+            model_progress("rendering", 0.04, "Extracting original overlays (fonts, icons, progress bar)...")
+            ov_path = overlay.extract_persistent_overlay(orig_video, bg_entries, tmp_dir / "persistent_overlay.png")
+            if ov_path and ov_path.is_file():
+                raw_ov = cv2.imread(str(ov_path), cv2.IMREAD_UNCHANGED)
+                if raw_ov is not None and raw_ov.shape[2] == 4:
+                    if raw_ov.shape[:2] != (h, w):
+                        raw_ov = cv2.resize(raw_ov, (w, h), interpolation=cv2.INTER_AREA)
+                    persistent_rgba = raw_ov
+                    scrim_rgba = overlay.compute_bottom_scrim(w, h, top_alpha=0.18, bottom_alpha=0.40)
+                    bar_band = overlay.find_progress_bar_rows(orig_video, bg_entries)
+
         seg_paths = []
-        for idx, entry in enumerate(entries, 1):
-            model_progress("rendering", 0.05 + 0.55 * ((idx - 1) / max(1, len(entries))), f"Rendering scene {idx}/{len(entries)}: {entry['clip_name']}")
-            seg_path = tmp_dir / f"seg_{idx:03d}.mp4"
-            _render_segment(
-                {"path": folder / "user_material" / entry["clip_name"], "kind": entry["clip_kind"], "duration": entry.get("clip_duration")},
-                entry["duration_s"],
-                (w, h),
-                fps_str,
-                seg_path,
-                tmp_dir,
-                idx,
-            )
-            seg_paths.append(seg_path)
+        orig_cap = cv2.VideoCapture(str(orig_video)) if has_frame_modes else None
+        try:
+            for idx, entry in enumerate(entries, 1):
+                mode = entry.get("mode", "BG_REPLACE")
+                seg_path = tmp_dir / f"seg_{idx:03d}.mp4"
+                share = 0.08 + 0.62 * ((idx - 1) / max(1, len(entries)))
+
+                if not has_frame_modes:
+                    model_progress("rendering", share, f"Rendering scene {idx}/{len(entries)}: {entry['clip_name']}")
+                    _render_segment(
+                        {"path": folder / "user_material" / entry["clip_name"], "kind": entry["clip_kind"], "duration": entry.get("clip_duration"), "start_s": entry.get("start_s_trim", 0.0)},
+                        entry["duration_s"], (w, h), fps_str, seg_path, tmp_dir, idx,
+                    )
+                    seg_paths.append(seg_path)
+                    continue
+
+                a, b = int(entry["start_frame"]), int(entry["end_frame"])
+                n_frames = max(1, b - a)
+
+                if mode == "KEEP_ORIGINAL":
+                    model_progress("rendering", share, f"Scene {idx}/{len(entries)}: keeping original graphic/intro")
+                    def keep_gen(start_f=a, count=n_frames):
+                        orig_cap.set(cv2.CAP_PROP_POS_FRAMES, start_f)
+                        for _ in range(count):
+                            ok, f = orig_cap.read()
+                            if not ok or f is None:
+                                f = np.zeros((h, w, 3), np.uint8)
+                            yield overlay.cover_crop(f, w, h) if f.shape[:2] != (h, w) else f
+                    _render_raw_segment(keep_gen(), fps_str, (w, h), seg_path)
+
+                elif mode == "SLOT_REPLACE" and entry.get("slots"):
+                    slots = entry["slots"]
+                    slot_clip_names = entry.get("slot_clips") or [entry["clip_name"]] * len(slots)
+                    model_progress("rendering", share, f"Scene {idx}/{len(entries)}: filling {len(slots)} template slot(s)")
+                    readers, closers = [], []
+                    for s_i, cname in enumerate(slot_clip_names):
+                        cmeta = next((c for c in match_plan.get("clips") or [] if c["name"] == cname), None)
+                        ckind = cmeta["kind"] if cmeta else ("photo" if Path(cname).suffix.lower() in PHOTO_EXTS else "video")
+                        st_s = (entry.get("slot_starts") or [0.0] * len(slots))[s_i]
+                        rd, cl = _open_clip_reader({"path": folder / "user_material" / cname, "kind": ckind}, st_s)
+                        readers.append(rd)
+                        closers.append(cl)
+                    try:
+                        def slot_gen(start_f=a, count=n_frames, sl=slots, rds=readers):
+                            orig_cap.set(cv2.CAP_PROP_POS_FRAMES, start_f)
+                            for i in range(count):
+                                ok, of = orig_cap.read()
+                                if not ok or of is None:
+                                    of = np.zeros((h, w, 3), np.uint8)
+                                if of.shape[:2] != (h, w):
+                                    of = overlay.cover_crop(of, w, h)
+                                user_frames = [rd(i, count, fps_f) for rd in rds]
+                                yield overlay.composite_into_slots(of, user_frames, sl)
+                        _render_raw_segment(slot_gen(), fps_str, (w, h), seg_path)
+                    finally:
+                        for cl in closers:
+                            cl()
+
+                else:
+                    # BG_REPLACE: best-moment user clip + subtle original color grade + pixel-exact preserved RGBA overlay.
+                    use_ov = persistent_rgba is not None and overlay.shot_has_overlay(orig_video, a, b, persistent_rgba)
+                    model_progress("rendering", share, f"Scene {idx}/{len(entries)}: {entry['clip_name']}" + (" (overlay preserved)" if use_ov else ""))
+                    rd, cl = _open_clip_reader(
+                        {"path": folder / "user_material" / entry["clip_name"], "kind": entry["clip_kind"]},
+                        entry.get("start_s_trim", 0.0),
+                    )
+                    cstats = entry.get("color_stats")
+                    try:
+                        def bg_gen(start_f=a, count=n_frames, r_fn=rd, stats=cstats, with_ov=use_ov, b_band=bar_band):
+                            if with_ov and b_band:
+                                orig_cap.set(cv2.CAP_PROP_POS_FRAMES, start_f)
+                            for i in range(count):
+                                uf = r_fn(i, count, fps_f)
+                                if uf is None:
+                                    uf = np.zeros((h, w, 3), np.uint8)
+                                frame = overlay.cover_crop(uf, w, h)
+                                if stats:
+                                    frame = overlay.apply_color_grade(frame, stats, strength=0.35)
+                                if with_ov:
+                                    frame = _blend_rgba(frame, scrim_rgba)
+                                    frame = _blend_rgba(frame, persistent_rgba)
+                                    if b_band:
+                                        ok, of = orig_cap.read()
+                                        if ok and of is not None:
+                                            if of.shape[:2] != (h, w):
+                                                of = overlay.cover_crop(of, w, h)
+                                            y0, y1 = b_band
+                                            strip = of[y0:y1]
+                                            shsv = cv2.cvtColor(strip, cv2.COLOR_BGR2HSV)
+                                            acc = (shsv[..., 1] > 110) & (shsv[..., 2] > 90)
+                                            frame[y0:y1][acc] = strip[acc]
+                                yield frame
+                        _render_raw_segment(bg_gen(), fps_str, (w, h), seg_path)
+                    finally:
+                        cl()
+
+                seg_paths.append(seg_path)
+        finally:
+            if orig_cap is not None:
+                orig_cap.release()
 
         concat_file = tmp_dir / "concat.txt"
         concat_file.write_text("".join(_concat_line(p) for p in seg_paths), "utf-8")
         joined = tmp_dir / "joined.mp4"
-        model_progress("rendering", 0.65, "Joining scenes...")
+        model_progress("rendering", 0.74, "Joining scenes...")
         r = subprocess.run(
             [media.tool("ffmpeg"), "-y", "-v", "error", "-nostdin", "-f", "concat", "-safe", "0", "-i", str(concat_file), "-c", "copy", str(joined)],
             capture_output=True, text=True, encoding="utf-8", errors="replace", creationflags=NO_WINDOW,
@@ -434,22 +614,20 @@ def render_final_reel(folder, match_plan, model_progress=lambda stage, share, ms
         if r.returncode:
             raise RuntimeError(f"FFmpeg concat failed: {r.stderr.strip()[-250:]}")
 
-        # Overlay planned captions via transparent PNGs + mix original audio (if available).
-        text_rows = report.get("text") or []
-        audio_path = _find_audio(folder)
+        # Only draw fallback Pillow captions when NO pixel-exact overlay was extracted (legacy/simple reels).
         overlays = []
-        if text_rows:
-            model_progress("rendering", 0.72, f"Adding {len(text_rows)} text captions...")
+        text_rows = report.get("text") or []
+        if text_rows and persistent_rgba is None and not has_frame_modes:
+            model_progress("rendering", 0.80, f"Adding {len(text_rows)} text captions...")
             for i, row in enumerate(text_rows):
                 png = tmp_dir / f"cap_{i:03d}.png"
                 try:
                     _make_caption_png(row, (w, h), png)
-                    start_s = row["start"] / float(fps_frac)
-                    end_s = row["end"] / float(fps_frac)
-                    overlays.append((png, start_s, end_s))
+                    overlays.append((png, row["start"] / fps_f, row["end"] / fps_f))
                 except Exception:
                     continue
 
+        audio_path = _find_audio(folder)
         out_path = folder / "final_reel.mp4"
         cmd = [media.tool("ffmpeg"), "-y", "-v", "error", "-nostdin", "-i", str(joined)]
         for png, _, _ in overlays:
@@ -459,8 +637,7 @@ def render_final_reel(folder, match_plan, model_progress=lambda stage, share, ms
             cmd += ["-i", str(audio_path)]
 
         if overlays:
-            chain = []
-            prev = "[0:v]"
+            chain, prev = [], "[0:v]"
             for i, (_, s, e) in enumerate(overlays):
                 nxt = "[vout]" if i == len(overlays) - 1 else f"[v{i}]"
                 chain.append(f"{prev}[{i + 1}:v]overlay=0:0:enable='between(t,{s:.4f},{e:.4f})'{nxt}")
@@ -479,7 +656,7 @@ def render_final_reel(folder, match_plan, model_progress=lambda stage, share, ms
             "-c:v", "libx264", "-preset", "veryfast", "-crf", "22",
             "-pix_fmt", "yuv420p", "-movflags", "+faststart", str(out_path),
         ]
-        model_progress("rendering", 0.82, "Encoding final_reel.mp4...")
+        model_progress("rendering", 0.86, "Encoding final_reel.mp4...")
         r = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", creationflags=NO_WINDOW)
         if r.returncode:
             raise RuntimeError(f"FFmpeg final encode failed: {r.stderr.strip()[-300:]}")
@@ -555,7 +732,6 @@ class RenderJobs:
             if not files:
                 raise ValueError("Upload at least one photo or video to Your Material first.")
 
-            # Stage 1: Analyze uploaded media (lightweight metadata + 1-2 thumbnails per file).
             self._update("analyzing", 0.0, f"Analyzing {len(files)} uploaded files...", f"Scanning {len(files)} media files...")
             clips = []
             for i, p in enumerate(files, 1):
@@ -571,15 +747,35 @@ class RenderJobs:
                 raise ValueError("None of the uploaded media files could be read.")
             log_fn(f"Ready: {len(clips)} usable clips.")
 
-            # Stage 2: AI scene matching (batched thumbnails -> match_plan.json).
             check_stop()
-            self._update("matching", 0.1, "Extracting reference scenes...")
+            self._update("matching", 0.1, "Cleaning cuts & classifying shots (Keep / Slot / BG)...")
             scenes = _build_scenes(plan, report, folder)
+            kept = sum(1 for s in scenes if s["mode"] == "KEEP_ORIGINAL")
+            slotted = sum(1 for s in scenes if s["mode"] == "SLOT_REPLACE")
+            bgs = sum(1 for s in scenes if s["mode"] == "BG_REPLACE")
+            log_fn(f"Detected {len(scenes)} clean scenes ({kept} keep-original, {slotted} slot-replace, {bgs} bg-replace).")
+
             raw_matches = match_scenes(scenes, clips, model_factory, log=log_fn)
             clip_map = {c["index"]: c for c in clips}
+            used_starts: dict[str, list[float]] = {}
             plan_scenes = []
             for s, m in zip(scenes, raw_matches):
                 c = clip_map[m["clip"]]
+                # Pick sharpest, best-exposed moment inside the video (avoiding blurry/0s frames & repeat offsets).
+                start_trim = 0.0
+                if c["kind"] == "video" and s["mode"] != "KEEP_ORIGINAL":
+                    start_trim = overlay.pick_best_window(c["path"], c.get("duration") or 0.0, s["duration_s"], used_starts.get(c["name"], ()))
+                    used_starts.setdefault(c["name"], []).append(start_trim)
+                # For multi-slot screens (e.g. 4 profile cards), assign distinct user clips to each slot.
+                slot_clips, slot_starts = [], []
+                if s["mode"] == "SLOT_REPLACE" and s.get("slots"):
+                    for sl_i in range(len(s["slots"])):
+                        pick = clips[(m["clip"] - 1 + sl_i) % len(clips)]
+                        slot_clips.append(pick["name"])
+                        st = overlay.pick_best_window(pick["path"], pick.get("duration") or 0.0, s["duration_s"], used_starts.get(pick["name"], ())) if pick["kind"] == "video" else 0.0
+                        slot_starts.append(st)
+                        if pick["kind"] == "video":
+                            used_starts.setdefault(pick["name"], []).append(st)
                 plan_scenes.append({
                     "scene": s["scene"],
                     "start_frame": s["start_frame"],
@@ -587,11 +783,18 @@ class RenderJobs:
                     "start_s": s["start_s"],
                     "end_s": s["end_s"],
                     "duration_s": s["duration_s"],
+                    "mode": s["mode"],
+                    "auto_mode": s["auto_mode"],
+                    "slots": s["slots"],
+                    "slot_clips": slot_clips,
+                    "slot_starts": slot_starts,
+                    "color_stats": s.get("color_stats"),
                     "texts": s["texts"],
                     "clip_index": c["index"],
                     "clip_name": c["name"],
                     "clip_kind": c["kind"],
                     "clip_duration": c.get("duration"),
+                    "start_s_trim": start_trim,
                     "reason": m.get("reason", ""),
                 })
             match_plan = {
@@ -605,11 +808,10 @@ class RenderJobs:
             (folder / "match_plan.json").write_text(json.dumps(match_plan, indent=2, ensure_ascii=False), "utf-8")
             log_fn("Saved match_plan.json.")
 
-            # Stage 3: Fast local FFmpeg rendering -> final_reel.mp4.
             check_stop()
             def render_tick(stage, share, msg):
                 check_stop()
-                self._update(stage, share, msg, log=msg if stage == "done" or share in (0.65, 0.72, 0.82) else None)
+                self._update(stage, share, msg, log=msg if stage == "done" or share in (0.04, 0.74, 0.86) else None)
 
             out_path = render_final_reel(folder, match_plan, render_tick)
             with self.lock:

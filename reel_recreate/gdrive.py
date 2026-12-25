@@ -1,11 +1,15 @@
-"""Import public photos and videos from Google Drive (single files or shared folders) with no API key required."""
+"""Import public photos and videos from Google Drive (single files or multiple shared folders) with live progress, elapsed time, and ETA."""
 from __future__ import annotations
 
 import http.cookiejar
+import inspect
 import mimetypes
 import re
 import shutil
 import tempfile
+import threading
+import time
+import traceback
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -57,7 +61,16 @@ def parse_drive_url(link):
 
 def split_links(text):
     """Split one or more pasted Google Drive links separated by newlines, spaces, or commas."""
-    return [part.strip() for part in re.split(r"[\s,]+", text or "") if part.strip()]
+    if isinstance(text, (list, tuple)):
+        parts = [p for item in text for p in re.split(r"[\s,]+", str(item or "")) if p.strip()]
+    else:
+        parts = [part.strip() for part in re.split(r"[\s,]+", text or "") if part.strip()]
+    seen, out = set(), []
+    for p in parts:
+        if p not in seen:
+            seen.add(p)
+            out.append(p)
+    return out
 
 
 def _filename_from_headers(headers, default_id):
@@ -85,12 +98,14 @@ def _extract_confirm_url(html_text, fallback_id):
     return None
 
 
-def _stream_response(resp, target_path, tick=None):
+def _stream_response(resp, target_path, tick=None, stop_event=None):
     total_raw = resp.headers.get("Content-Length")
     total = int(total_raw) if total_raw and total_raw.isdigit() else 0
     written = 0
     with open(target_path, "wb") as f:
         while chunk := resp.read(1 << 20):
+            if stop_event and stop_event.is_set():
+                raise InterruptedError("Stopped by user.")
             f.write(chunk)
             written += len(chunk)
             if tick and total:
@@ -98,7 +113,7 @@ def _stream_response(resp, target_path, tick=None):
     return written
 
 
-def download_file(file_id, out_dir, allowed_exts=None, tick=None):
+def download_file(file_id, out_dir, allowed_exts=None, tick=None, stop_event=None, preferred_name=None):
     """Stream one public Google Drive file into out_dir. Returns the saved Path."""
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -126,10 +141,9 @@ def download_file(file_id, out_dir, allowed_exts=None, tick=None):
                 resp.close()
                 raise DriveError("Google Drive blocked or denied this file. Check sharing permissions or try again later.")
 
-        raw_name = _filename_from_headers(resp.headers, file_id)
+        raw_name = preferred_name or _filename_from_headers(resp.headers, file_id)
         ext = Path(raw_name).suffix.lower()
         if ext not in allowed:
-            # Try guessing extension from MIME type if Drive omitted one.
             guessed = MIME_EXTS.get(ctype.split(";", 1)[0].strip())
             if guessed and guessed in allowed:
                 raw_name = f"{Path(raw_name).stem}{guessed}"
@@ -139,7 +153,7 @@ def download_file(file_id, out_dir, allowed_exts=None, tick=None):
 
         target = render.safe_filename(raw_name, out_dir)
         try:
-            written = _stream_response(resp, target, tick=tick)
+            written = _stream_response(resp, target, tick=tick, stop_event=stop_event)
             resp.close()
         except Exception:
             resp.close()
@@ -159,6 +173,38 @@ def download_file(file_id, out_dir, allowed_exts=None, tick=None):
         raise DriveError("Could not reach Google Drive. Check your internet connection.") from e
 
 
+def _gdown_call(gdown, **kwargs):
+    params = inspect.signature(gdown.download_folder).parameters
+    clean = {k: v for k, v in kwargs.items() if k in params}
+    return gdown.download_folder(**clean)
+
+
+def list_folder_entries(folder_id):
+    """Return list of {'id', 'name'} inside a shared Drive folder using gdown skip_download, or None."""
+    try:
+        import gdown
+    except ImportError as e:
+        raise DriveError("Folder downloads need the 'gdown' package. Install it with: uv pip install gdown (or paste individual file links).") from e
+
+    params = inspect.signature(gdown.download_folder).parameters
+    if "skip_download" not in params:
+        return None
+    url = f"https://drive.google.com/drive/folders/{folder_id}"
+    try:
+        items = _gdown_call(gdown, url=url, quiet=True, skip_download=True, remaining_ok=True)
+    except Exception as e:
+        raise DriveError(f"Could not read Drive folder. Make sure sharing is 'Anyone with the link can view'. ({e})") from e
+    if not items:
+        return None
+    entries = []
+    for item in items:
+        fid = getattr(item, "id", None)
+        fname = getattr(item, "path", None) or getattr(item, "local_path", None)
+        if fid and fname:
+            entries.append({"id": fid, "name": Path(fname).name})
+    return entries or None
+
+
 def download_folder(folder_id, out_dir):
     """Download all public photos and videos inside a shared Google Drive folder using gdown."""
     try:
@@ -172,11 +218,7 @@ def download_folder(folder_id, out_dir):
     tmp_dir = Path(tempfile.mkdtemp(prefix="gdrive_import_"))
     saved, skipped = [], []
     try:
-        import inspect
-        kwargs = {"url": url, "output": str(tmp_dir), "quiet": True}
-        if "remaining_ok" in inspect.signature(gdown.download_folder).parameters:
-            kwargs["remaining_ok"] = True
-        result = gdown.download_folder(**kwargs)
+        result = _gdown_call(gdown, url=url, output=str(tmp_dir), quiet=True, remaining_ok=True)
         if not result:
             raise DriveError("No files could be downloaded. Make sure the Drive folder is set to 'Anyone with the link can view'.")
         for raw_path in result:
@@ -201,7 +243,7 @@ def download_folder(folder_id, out_dir):
 
 
 def import_links(raw_text, target_dir):
-    """Import one or more Google Drive file/folder links into target_dir."""
+    """Synchronous import of one or more Google Drive file/folder links into target_dir."""
     links = split_links(raw_text)
     if not links:
         raise DriveError("Paste a Google Drive file or folder link first.")
@@ -221,3 +263,192 @@ def import_links(raw_text, target_dir):
     if not saved:
         raise DriveError(errors[0] if errors else "Nothing was imported from Google Drive.")
     return {"saved": saved, "skipped": skipped, "errors": errors}
+
+
+class DriveImportJobs:
+    """Asynchronous Google Drive importer reporting %, elapsed seconds, approx ETA, and live log."""
+
+    def __init__(self):
+        self.lock = threading.RLock()
+        self.state = None
+        self.stop = threading.Event()
+
+    def running(self):
+        return bool(self.state and self.state["state"] == "running")
+
+    def status(self):
+        with self.lock:
+            if not self.state:
+                return None
+            out = dict(self.state)
+            if out["state"] == "running":
+                elapsed = max(0.0, time.time() - out["started"])
+                out["elapsed"] = round(elapsed, 1)
+                if out["share"] > 0.02:
+                    total_est = elapsed / out["share"]
+                    out["eta"] = round(max(0.0, total_est - elapsed), 1)
+                else:
+                    out["eta"] = None
+            return out
+
+    def cancel(self):
+        self.stop.set()
+
+    def start(self, folder, raw_links):
+        links = split_links(raw_links)
+        if not links:
+            raise DriveError("Paste at least one Google Drive file or folder link.")
+        folder = Path(folder).resolve()
+        with self.lock:
+            if self.running():
+                raise ValueError("A Google Drive import is already running. Wait or stop it first.")
+            self.stop = threading.Event()
+            self.state = {
+                "state": "running",
+                "stage": "scanning",
+                "share": 0.0,
+                "percent": 0,
+                "done_items": 0,
+                "total_items": 0,
+                "elapsed": 0.0,
+                "eta": None,
+                "started": time.time(),
+                "template": folder.name,
+                "message": f"Scanning {len(links)} Drive link(s)...",
+                "saved": [],
+                "skipped": [],
+                "errors": [],
+                "logs": [],
+                "error": None,
+                "files": [],
+            }
+            threading.Thread(target=self._run, args=(folder, links, self.stop), daemon=True).start()
+            return self.status()
+
+    def _update(self, stage=None, share=None, message=None, log=None, done=None, total=None):
+        with self.lock:
+            if stage:
+                self.state["stage"] = stage
+            if share is not None:
+                s = round(max(0.0, min(1.0, share)), 4)
+                self.state["share"] = s
+                self.state["percent"] = int(round(s * 100))
+            if done is not None:
+                self.state["done_items"] = done
+            if total is not None:
+                self.state["total_items"] = total
+            if message:
+                self.state["message"] = message
+            if log:
+                self.state["logs"] = (self.state["logs"] + [log])[-40:]
+
+    def _run(self, folder, links, stop):
+        def check_stop():
+            if stop.is_set():
+                raise InterruptedError("Stopped by user.")
+
+        mat_dir = folder / "user_material"
+        mat_dir.mkdir(parents=True, exist_ok=True)
+        saved, skipped, errors = [], [], []
+        queue: list[tuple[str, str, str | None]] = []  # ('file', id, name) or ('folder_fallback', id, None)
+
+        try:
+            # Phase 1: Expand all folders up front so we have an exact total count for % and ETA.
+            for idx, link in enumerate(links, 1):
+                check_stop()
+                self._update("scanning", 0.0, f"Scanning link {idx}/{len(links)}...")
+                try:
+                    kind, item_id = parse_drive_url(link)
+                    if kind == "folder":
+                        entries = list_folder_entries(item_id)
+                        if entries:
+                            media_entries = [e for e in entries if Path(e["name"]).suffix.lower() in render.MEDIA_EXTS]
+                            non_media = [e["name"] for e in entries if Path(e["name"]).suffix.lower() not in render.MEDIA_EXTS]
+                            skipped.extend(non_media)
+                            for e in media_entries:
+                                queue.append(("file", e["id"], e["name"]))
+                            self._update(log=f"Folder {idx}: found {len(media_entries)} media file(s)" + (f" (skipping {len(non_media)} non-media)" if non_media else ""))
+                        else:
+                            queue.append(("folder_fallback", item_id, None))
+                            self._update(log=f"Folder {idx}: will download with gdown")
+                    else:
+                        queue.append(("file", item_id, None))
+                except DriveError as e:
+                    errors.append(str(e))
+                    self._update(log=f"Link {idx} error: {e}")
+
+            total = len(queue)
+            if total == 0:
+                raise DriveError(errors[0] if errors else "No supported photos or videos were found in those Google Drive links.")
+
+            self._update("downloading", 0.0, f"Starting download of {total} item(s)...", done=0, total=total)
+
+            # Phase 2: Download every queued item with byte-level progress & ETA.
+            for i, (kind, item_id, name) in enumerate(queue):
+                check_stop()
+                label = name or f"item {i + 1}"
+                self._update("downloading", i / total, f"Downloading {i + 1}/{total}: {label}", done=i, total=total)
+                try:
+                    if kind == "folder_fallback":
+                        f_saved, f_skipped = download_folder(item_id, mat_dir)
+                        saved.extend(f_saved)
+                        skipped.extend(f_skipped)
+                        self._update(log=f"Downloaded folder ({len(f_saved)} files)")
+                    else:
+                        def on_byte(frac, base=i, tot=total, lbl=label):
+                            self._update("downloading", (base + frac) / tot, f"Downloading {base + 1}/{tot} ({int(frac * 100)}%): {lbl}")
+                        saved_path = download_file(item_id, mat_dir, tick=on_byte, stop_event=stop, preferred_name=name)
+                        saved.append(saved_path.name)
+                        self._update(log=f"Saved {saved_path.name}")
+                except InterruptedError:
+                    raise
+                except DriveError as e:
+                    errors.append(str(e))
+                    self._update(log=f"Failed {label}: {e}")
+                self._update("downloading", (i + 1) / total, done=i + 1, total=total)
+
+            if not saved:
+                raise DriveError(errors[0] if errors else "Nothing was imported from Google Drive.")
+
+            with self.lock:
+                elapsed = round(max(0.0, time.time() - self.state["started"]), 1)
+                self.state.update(
+                    state="done",
+                    stage="done",
+                    share=1.0,
+                    percent=100,
+                    elapsed=elapsed,
+                    eta=0.0,
+                    saved=saved,
+                    skipped=skipped,
+                    errors=errors,
+                    files=render.list_material(folder),
+                    message=f"Imported {len(saved)} file(s) from Google Drive in {int(elapsed)}s.",
+                )
+        except InterruptedError:
+            with self.lock:
+                self.state.update(
+                    state="stopped",
+                    elapsed=round(max(0.0, time.time() - self.state["started"]), 1),
+                    eta=None,
+                    saved=saved,
+                    skipped=skipped,
+                    errors=errors,
+                    files=render.list_material(folder),
+                    message="Stopped.",
+                )
+        except Exception as e:
+            known = isinstance(e, (DriveError, ValueError, RuntimeError))
+            with self.lock:
+                self.state.update(
+                    state="failed",
+                    elapsed=round(max(0.0, time.time() - self.state["started"]), 1),
+                    eta=None,
+                    saved=saved,
+                    skipped=skipped,
+                    errors=errors,
+                    files=render.list_material(folder),
+                    error=str(e) if known else "Google Drive import failed.",
+                    detail="" if known else traceback.format_exc()[-1000:],
+                    message="Failed",
+                )

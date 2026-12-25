@@ -4,7 +4,7 @@ const STEPS = {get: 'Downloading video', sound: 'Extracting audio', cuts: 'Makin
 const RENDER_STEPS = [['uploading', 'Uploading'], ['analyzing', 'Analyzing'], ['matching', 'Matching'], ['rendering', 'Rendering'], ['done', 'Done']];
 let token = document.documentElement.dataset.token;
 let state = null, shown = null, timer = null, result = null, offline = false;
-let queuedFiles = [], savedFiles = [], uploading = false, renderShown = null, selectedTemplate = '';
+let queuedFiles = [], savedFiles = [], uploading = false, renderShown = null, driveShown = null, selectedTemplate = '', shotOverrides = {};
 
 async function call(path, data, options) {
   const send = () => fetch(path, options || data ? {method: 'POST', ...(options || {headers: {'Content-Type': 'application/json'}, body: JSON.stringify(data)}),
@@ -52,7 +52,7 @@ async function refresh() {
     offline = !!e.offline;
     problem(e.message);
   }
-  timer = setTimeout(refresh, (state && state.job && state.job.state === 'running') || (state && state.render && state.render.state === 'running') ? 600 : 3000);
+  timer = setTimeout(refresh, (state && state.job && state.job.state === 'running') || (state && state.render && state.render.state === 'running') || (state && state.drive && state.drive.state === 'running') ? 600 : 3000);
 }
 
 /* The step cards. at is the running step, or the number of steps when everything is finished. */
@@ -109,6 +109,7 @@ function draw(next) {
     syncTemplateSelect();
   }
   drawRender(state.render);
+  drawDrive(state.drive);
 }
 
 /* A short message at the bottom of the screen. */
@@ -352,7 +353,7 @@ function syncTemplateSelect() {
 }
 
 async function loadSavedMaterial(name) {
-  if (!name) { savedFiles = []; return drawMaterialGrid(); }
+  if (!name) { savedFiles = []; $('shotReviewBox').hidden = true; return drawMaterialGrid(); }
   try {
     const info = await call('/api/material/list/' + encodeURIComponent(name));
     savedFiles = info.files || [];
@@ -361,6 +362,47 @@ async function loadSavedMaterial(name) {
     savedFiles = [];
   }
   drawMaterialGrid();
+  loadShots(name);
+}
+
+async function loadShots(name) {
+  if (!name) { $('shotReviewBox').hidden = true; return; }
+  try {
+    const res = await call('/api/render/shots/' + encodeURIComponent(name));
+    const shots = res.shots || [];
+    shotOverrides = {};
+    shots.forEach(s => { if (s.override && s.override !== 'AUTO') shotOverrides[String(s.scene)] = s.override; });
+    $('shotReviewBox').hidden = !shots.length;
+    $('shotCount').textContent = `(${shots.length} clean shots)`;
+    const modeLabel = {KEEP_ORIGINAL: 'Keep Original', SLOT_REPLACE: 'Slot Replace', BG_REPLACE: 'Replace BG'};
+    $('shotGrid').replaceChildren(...shots.map(s => {
+      const card = el('div', 'shot-card');
+      const img = Object.assign(el('img'), {src: s.thumb, alt: `Shot ${s.scene}`, loading: 'lazy'});
+      const info = el('div', 'shot-info');
+      const badge = s.slots > 0 ? ` · ${s.slots} slot${s.slots > 1 ? 's' : ''}` : '';
+      info.append(el('b', '', `#${s.scene} · ${s.start_s}s–${s.end_s}s`), el('small', '', (modeLabel[s.auto_mode] || s.auto_mode) + badge));
+      const sel = el('select');
+      sel.setAttribute('aria-label', `Mode for shot ${s.scene}`);
+      [['AUTO', 'Auto'], ['KEEP_ORIGINAL', 'Keep Original'], ['SLOT_REPLACE', 'Slot Replace'], ['BG_REPLACE', 'Replace BG']].forEach(([val, lbl]) => {
+        sel.append(Object.assign(el('option', '', lbl), {value: val}));
+      });
+      sel.value = s.override || 'AUTO';
+      sel.onchange = async () => {
+        if (sel.value === 'AUTO') delete shotOverrides[String(s.scene)];
+        else shotOverrides[String(s.scene)] = sel.value;
+        try {
+          await call('/api/render/overrides', {template: name, overrides: shotOverrides});
+          say(`Shot #${s.scene} set to ${sel.options[sel.selectedIndex].text}.`);
+        } catch (e) {
+          say(e.message, true);
+        }
+      };
+      card.append(img, info, sel);
+      return card;
+    }));
+  } catch {
+    $('shotReviewBox').hidden = true;
+  }
 }
 
 function addMaterialFiles(fileList) {
@@ -527,37 +569,108 @@ $('renderStop').onclick = async () => {
   try { await call('/api/render/stop', {}); } catch {}
 };
 
+/* --- Multiple Google Drive folder/file inputs + live %, elapsed, approx ETA --- */
+function addDriveRow(value) {
+  const row = el('div', 'drive-row');
+  const input = Object.assign(el('input'), {type: 'text', autocomplete: 'off', value: value || '', placeholder: 'Paste Drive folder or file link'});
+  input.setAttribute('aria-label', 'Google Drive folder or file link');
+  input.addEventListener('paste', e => {
+    const text = (e.clipboardData || window.clipboardData).getData('text') || '';
+    const parts = text.split(/[\s,]+/).filter(Boolean);
+    if (parts.length > 1) {
+      e.preventDefault();
+      input.value = parts[0];
+      parts.slice(1).forEach(p => addDriveRow(p));
+    }
+  });
+  const del = el('button', 'drive-del', '×');
+  del.type = 'button';
+  del.title = 'Remove link';
+  del.setAttribute('aria-label', 'Remove Drive link');
+  del.onclick = () => {
+    if ($('driveList').children.length > 1) row.remove();
+    else input.value = '';
+  };
+  row.append(input, del);
+  $('driveList').append(row);
+}
+addDriveRow('');
+$('addDriveRow').onclick = () => addDriveRow('');
+
+function drawDrive(d) {
+  if (!d) return;
+  const running = d.state === 'running';
+  $('driveStatus').hidden = false;
+  $('driveImport').disabled = running;
+  $('driveStop').hidden = !running;
+  const pct = d.percent != null ? d.percent : Math.round((d.share || 0) * 100);
+  $('driveFill').style.width = Math.max(0, Math.min(100, pct)) + '%';
+  const countTxt = d.total_items ? ` · ${d.done_items || 0}/${d.total_items} files` : '';
+  $('drivePct').textContent = `${pct}%${countTxt}`;
+  const elapsed = d.elapsed != null ? 'Elapsed ' + clock(d.elapsed) : '';
+  const eta = running ? (d.eta != null ? ' · ETA ~' + clock(d.eta) : ' · Calculating ETA…') : '';
+  $('driveTime').textContent = elapsed + eta;
+  $('driveMsg').textContent = d.message || '';
+  const hasLogs = d.logs && d.logs.length > 0;
+  $('driveLogBox').hidden = !hasLogs;
+  if (hasLogs) $('driveLog').textContent = d.logs.join('\n');
+
+  const key = `${d.state}:${d.started}:${d.done_items}:${d.saved ? d.saved.length : 0}`;
+  if (driveShown !== key) {
+    driveShown = key;
+    if (d.files && d.files.length && d.template === selectedTemplate) {
+      savedFiles = d.files;
+      $('materialToolbar').hidden = false;
+      drawMaterialGrid();
+    }
+    const noteEl = $('driveNote');
+    if (d.state === 'done') {
+      noteEl.hidden = false;
+      const parts = [`Imported ${d.saved.length} file(s)`];
+      if (d.skipped && d.skipped.length) parts.push(`skipped ${d.skipped.length} non-media`);
+      if (d.errors && d.errors.length) parts.push(`${d.errors.length} failed`);
+      noteEl.className = 'drive-note ' + (d.errors && d.errors.length ? '' : 'ok');
+      noteEl.textContent = parts.join(' · ') + '.';
+    } else if (d.state === 'failed') {
+      noteEl.hidden = false;
+      noteEl.className = 'drive-note bad';
+      noteEl.textContent = d.error || 'Drive import failed.';
+    } else if (d.state === 'stopped') {
+      noteEl.hidden = false;
+      noteEl.className = 'drive-note';
+      noteEl.textContent = `Stopped (${d.saved ? d.saved.length : 0} file(s) saved).`;
+    } else {
+      noteEl.hidden = true;
+    }
+  }
+}
+
+$('driveStop').onclick = async () => {
+  try { await call('/api/material/drive/stop', {}); } catch {}
+};
+
 $('driveImport').onclick = async () => {
   renderError('');
   const noteEl = $('driveNote');
-  const raw = $('driveLinks').value.trim();
+  const links = [...$('driveList').querySelectorAll('input')].map(i => i.value.trim()).filter(Boolean);
   const templateName = selectedTemplate || $('renderTemplate').value;
   if (!templateName) {
     return renderError('First recreate a Sample Reel so there is a template folder to import Drive files into.');
   }
-  if (!raw) {
-    return renderError('Paste a public Google Drive file or folder link first.');
+  if (!links.length) {
+    return renderError('Paste at least one public Google Drive folder or file link first.');
   }
-  $('driveImport').disabled = true;
-  noteEl.hidden = false;
-  noteEl.className = 'drive-note';
-  noteEl.textContent = 'Importing from Google Drive…';
+  noteEl.hidden = true;
   try {
-    const r = await call('/api/material/drive', {template: templateName, links: raw});
-    savedFiles = r.files || savedFiles;
-    $('driveLinks').value = '';
-    $('materialToolbar').hidden = false;
-    drawMaterialGrid();
-    const parts = [`Imported ${r.saved.length} ${r.saved.length === 1 ? 'file' : 'files'} from Drive`];
-    if (r.skipped && r.skipped.length) parts.push(`skipped ${r.skipped.length} non-media`);
-    if (r.errors && r.errors.length) parts.push(`${r.errors.length} failed: ${r.errors[0]}`);
-    noteEl.className = 'drive-note ' + (r.errors && r.errors.length ? '' : 'ok');
-    noteEl.textContent = parts.join(' · ') + '.';
+    const r = await call('/api/material/drive/start', {template: templateName, links});
+    driveShown = null;
+    drawDrive(r.drive);
+    refresh();
   } catch (e) {
+    noteEl.hidden = false;
     noteEl.className = 'drive-note bad';
     noteEl.textContent = e.message;
   }
-  $('driveImport').disabled = false;
 };
 
 $('autoGenerate').onclick = async () => {

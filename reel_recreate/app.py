@@ -22,7 +22,7 @@ from urllib.parse import unquote, urlsplit
 
 import keyring
 
-from . import ai, capcut, connect, gdrive, library, render
+from . import ai, capcut, connect, gdrive, library, overlay, render
 from .jobs import XML, Jobs, cover
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -89,9 +89,10 @@ def show_file(path):
         subprocess.Popen(["xdg-open", str(path.parent)])
 
 
-def handler(jobs, settings, token, port, renderer=None):
+def handler(jobs, settings, token, port, renderer=None, driver=None):
     root = jobs.output.parent
     renderer = renderer or render.RenderJobs()
+    driver = driver or gdrive.DriveImportJobs()
     class Handler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
 
@@ -135,9 +136,17 @@ def handler(jobs, settings, token, port, renderer=None):
                 if path == "/":
                     return self.send(200, (STATIC / "index.html").read_bytes().replace(b"__TOKEN__", token.encode()), TYPES[".html"])
                 if path == "/api/state":
-                    return self.json({"settings": settings.public(), "job": jobs.job, "history": jobs.history(), "output": str(jobs.output), "render": renderer.status()})
+                    return self.json({"settings": settings.public(), "job": jobs.job, "history": jobs.history(), "output": str(jobs.output), "render": renderer.status(), "drive": driver.status()})
                 if path == "/api/render/status":
                     return self.json({"render": renderer.status()})
+                if path == "/api/material/drive/status":
+                    return self.json({"drive": driver.status()})
+                if path.startswith("/api/render/shots/"):
+                    folder = jobs.folder(path[18:])
+                    return self.json({"shots": overlay.export_shot_previews(folder)})
+                if m := re.fullmatch(r"/shot-thumb/([^/]+)/(shot_\d+\.jpg)", path):
+                    folder = jobs.folder(m[1])
+                    return self.file(folder / "media/shot_thumbs" / m[2])
                 if path.startswith("/api/material/list/"):
                     folder = jobs.folder(path[19:])
                     return self.json({"files": render.list_material(folder), "has_final": (folder / "final_reel.mp4").is_file()})
@@ -207,7 +216,7 @@ def handler(jobs, settings, token, port, renderer=None):
                 if length > 100_000:
                     return self.json({"error": "That request is too large."}, 413)
                 data = json.loads(self.rfile.read(length) or b"{}")
-                if not isinstance(data, dict) or not all(isinstance(v, (str, type(None))) for v in data.values()):
+                if not isinstance(data, dict) or not all(isinstance(v, (str, list, dict, type(None))) for v in data.values()):
                     raise ValueError("That request could not be read.")
                 self.act(path, data)
             except ai.AIError as e:
@@ -251,6 +260,16 @@ def handler(jobs, settings, token, port, renderer=None):
                 mat_dir.mkdir(parents=True, exist_ok=True)
                 info = gdrive.import_links(d.get("links") or "", mat_dir)
                 return self.json({**info, "files": render.list_material(folder)})
+            elif path == "/api/material/drive/start":
+                folder = jobs.folder(d.get("template") or "")
+                return self.json({"drive": driver.start(folder, d.get("links") or "")})
+            elif path == "/api/material/drive/stop":
+                driver.cancel()
+                return self.json({"drive": driver.status()})
+            elif path == "/api/render/overrides":
+                folder = jobs.folder(d.get("template") or "")
+                saved = overlay.save_shot_overrides(folder, d.get("overrides") or {})
+                return self.json({"overrides": saved})
             elif path == "/api/render/start":
                 folder = jobs.folder(d.get("name") or "")
                 return self.json({"render": renderer.start(folder, settings.model)})
@@ -340,10 +359,10 @@ def serve(port=8990, data=ROOT, show=True, host="0.0.0.0"):
     data = Path(data)
     token = secrets.token_urlsafe(24)
     (data / "work").mkdir(parents=True, exist_ok=True)
-    jobs, settings, renderer = Jobs(data / "work", data / "output"), Settings(data / "settings.json"), render.RenderJobs()
+    jobs, settings, renderer, driver = Jobs(data / "work", data / "output"), Settings(data / "settings.json"), render.RenderJobs(), gdrive.DriveImportJobs()
     server = Server((host, port), BaseHTTPRequestHandler)
     port = server.server_address[1]
-    server.RequestHandlerClass = handler(jobs, settings, token, port, renderer)
+    server.RequestHandlerClass = handler(jobs, settings, token, port, renderer, driver)
     msg = f"Reel Recreate by IGR!S is running at http://127.0.0.1:{port}"
     if host == "0.0.0.0":
         lan = _lan_ip()

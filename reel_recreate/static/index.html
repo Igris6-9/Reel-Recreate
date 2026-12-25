@@ -34,15 +34,33 @@
         <input id="materialInput" type="file" multiple accept="image/*,video/*,.mp4,.mov,.m4v,.webm,.mkv,.avi,.jpg,.jpeg,.png,.webp,.bmp">
         <span><b>Add photos &amp; videos</b>, or drop multiple batches here</span>
       </label>
-      <div class="drive-row">
-        <input id="driveLinks" type="text" autocomplete="off" aria-label="Google Drive file or folder links" placeholder="Or paste Google Drive file/folder link(s)">
-        <button id="driveImport" type="button">Import Drive</button>
+      <div class="drive-box">
+        <div class="drive-head">
+          <span class="drive-title">Import from Google Drive (multiple folders/files)</span>
+          <button id="addDriveRow" type="button" class="mini">+ Add folder / link</button>
+        </div>
+        <div id="driveList" class="drive-list"></div>
+        <div class="row drive-actions">
+          <button id="driveImport" type="button">Import All from Drive</button>
+          <button id="driveStop" type="button" hidden>Stop</button>
+        </div>
+        <div id="driveStatus" class="render-status" hidden>
+          <div class="counts"><span id="drivePct">0%</span><span id="driveTime">Elapsed 0m 00s</span></div>
+          <div class="bar"><span id="driveFill" class="fill"></span></div>
+          <p id="driveMsg" class="drive-msg"></p>
+          <details id="driveLogBox" hidden><summary>Drive log</summary><pre id="driveLog"></pre></details>
+        </div>
+        <p id="driveNote" class="drive-note" hidden></p>
       </div>
-      <p id="driveNote" class="drive-note" hidden></p>
       <div id="materialToolbar" class="material-toolbar" hidden>
         <label class="tpl-pick"><span>Template</span><select id="renderTemplate" aria-label="Target sample reel template"></select></label>
         <button id="clearMaterial" type="button">Clear queued</button>
       </div>
+      <details id="shotReviewBox" class="shot-review" hidden>
+        <summary>Review shots &amp; overlay modes <span id="shotCount"></span></summary>
+        <p class="muted shot-hint">Keep Original keeps static logo/intro screens untouched. Slot Replace swaps only the photo/video inside UI cards/borders. Replace BG swaps the full video under preserved overlays.</p>
+        <div id="shotGrid" class="shot-grid"></div>
+      </details>
       <div id="materialGrid" class="material-grid" hidden></div>
       <div class="row material-actions">
         <button id="autoGenerate" class="primary" type="button">Auto-Generate Final Reel</button>
