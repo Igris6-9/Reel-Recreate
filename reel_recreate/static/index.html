@@ -1,0 +1,71 @@
+<!doctype html>
+<html lang="en" data-token="__TOKEN__">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Reel Recreate by IGR!S</title>
+<link rel="icon" href="/mark.svg">
+<link rel="stylesheet" href="/app.css">
+<script src="/app.js" defer></script>
+</head>
+<body>
+<header class="topbar">
+  <a class="brand" href="/"><img src="/mark.svg" alt="" width="30" height="30"><span>Reel Recreate <small>by IGR!S</small></span></a>
+  <button id="aiButton" type="button"><span class="dot"></span><span id="aiName">AI model</span></button>
+</header>
+
+<main>
+  <section id="startPanel" class="panel">
+    <h1>Recreate a reel</h1>
+    <form id="linkForm" class="row">
+      <input id="link" type="url" inputmode="url" autocomplete="off" aria-label="Reel link" placeholder="Paste an Instagram or YouTube link">
+      <button class="primary" type="submit">Recreate</button>
+    </form>
+    <label id="drop" class="drop"><input id="file" type="file" accept=".mp4,.mov,.m4v,.webm,.mkv,video/*"><span>or <b>choose a video</b>, or drop it here</span></label>
+  </section>
+
+  <section id="workPanel" class="panel" hidden>
+    <div class="head"><h2 id="workTitle" aria-live="polite"></h2><button id="stop" type="button">Stop</button></div>
+    <div class="counts"><span id="workCount"></span><span id="workTime"></span></div>
+    <div class="bar whole"><span id="wholeFill" class="fill"></span></div>
+    <ol id="stages"></ol>
+  </section>
+
+  <section id="problem" class="panel problem" hidden role="alert">
+    <p id="problemText"></p>
+    <details id="problemMore"><summary>Technical details</summary><pre id="problemDetail"></pre></details>
+    <div class="row"><button id="retry" class="primary" type="button">Try again</button><button id="problemSettings" type="button">Settings</button></div>
+  </section>
+
+  <section id="result" class="panel" hidden>
+    <div class="head"><h2>Reel Recreate <small>by IGR!S</small></h2><button id="openFolder" type="button">Open folder</button></div>
+    <video id="video" playsinline controls preload="metadata"></video>
+    <div class="export"><span>Export to</span><div id="resultApps" class="apps"></div></div>
+    <div id="fontBox" class="fonts" hidden><span id="fontText"></span><button id="checkFont" type="button">Check again</button></div>
+  </section>
+
+  <section id="templates" class="panel" hidden></section>
+
+  <dialog id="preview" aria-labelledby="previewName">
+    <div class="head"><h2 id="previewName"></h2><button id="previewClose" type="button">Close</button></div>
+    <video id="previewVideo" playsinline controls></video>
+  </dialog>
+  <p id="toast" role="status" hidden></p>
+</main>
+
+<footer>Reel Recreate by IGR!S</footer>
+
+<dialog id="settings" aria-labelledby="settingsTitle">
+  <form id="settingsForm" method="dialog">
+    <div class="head"><h2 id="settingsTitle">AI model</h2><button id="closeSettings" type="button" aria-label="Close">Close</button></div>
+    <label>Service<select id="provider"></select></label>
+    <label id="urlRow">Address<input id="url" type="url" autocomplete="off"></label>
+    <label id="keyRow"><span>API key <a id="keyHelp" target="_blank" rel="noreferrer">Get a key</a></span><input id="key" type="password" autocomplete="off" spellcheck="false"></label>
+    <label>Model<span class="row"><input id="model" list="modelList" autocomplete="off" spellcheck="false"><button id="loadModels" type="button">Load list</button></span></label>
+    <datalist id="modelList"></datalist>
+    <p id="settingsNote" class="muted"></p>
+    <div class="row end"><button id="forget" type="button">Remove key</button><button class="primary" type="submit">Save</button></div>
+  </form>
+</dialog>
+</body>
+</html>

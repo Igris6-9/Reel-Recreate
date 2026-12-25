@@ -1,0 +1,5 @@
+*.sh text eol=lf
+*.ps1 text eol=crlf
+*.bat text eol=crlf
+# Signed for Premiere Pro, so not a single byte may change.
+reel_recreate/premiere/** -text

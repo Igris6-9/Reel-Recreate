@@ -1,0 +1,14 @@
+.venv/
+__pycache__/
+output/
+work/
+settings.json
+dist/
+*.mp4
+.DS_Store
+my-library.json
+old copies/
+plans/
+guide/
+make_github_folder.py
+signing/

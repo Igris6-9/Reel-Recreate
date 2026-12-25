@@ -1,0 +1,29 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "reel-recreate"
+version = "1.0.0"
+description = "Reel Recreate by IGR!S: turn a reel into an editable Premiere Pro template."
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+requires-python = ">=3.11"
+dependencies = [
+  "numpy",
+  "opencv-python-headless",
+  "Pillow",
+  "fonttools",
+  "yt-dlp",
+  "keyring",
+  "anthropic",
+  "openai",
+  "static-ffmpeg==3.0",
+]
+
+[project.scripts]
+reel-recreate = "reel_recreate.cli:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["reel_recreate"]
